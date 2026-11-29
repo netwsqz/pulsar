@@ -27,11 +27,11 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import BinaryIO, Iterable, Optional
 
 from mutagen import File as MutagenFile
 
-from library_index import DEFAULT_LIBRARY_ROOT, _tag_value, read_tags
+from library_index import DEFAULT_LIBRARY_ROOT, _tag_value, read_tags, same_audio_file
 
 log = logging.getLogger("library_files")
 
@@ -46,6 +46,10 @@ SIDECAR_EXTENSIONS = frozenset({".nfo"})
 
 class LibraryFilesError(RuntimeError):
     """明确的拒绝：路径越界、目标已存在、写标签失败……"""
+
+
+class LibraryFileChanged(LibraryFilesError):
+    """文件版本核对后已变化，拒绝本次写操作。"""
 
 
 def _free_path(path: Path) -> Path:
@@ -69,7 +73,7 @@ class LibraryFiles:
 
     # ─── 删除 ─────────────────────────────────────────────
 
-    def delete(self, paths: Iterable[str]) -> dict:
+    def delete(self, paths: Iterable[str], *, expected: os.stat_result | None = None) -> dict:
         """把文件挪进回收站。单个失败不挡其他——返回里分开列。"""
         deleted, failed = [], []
         for raw in paths:
@@ -78,9 +82,11 @@ class LibraryFiles:
                 if not source.is_file():
                     raise LibraryFilesError(f"不是文件: {raw!r}")
                 rel = source.relative_to(self._library)
-                self._recycle_file(source, rel)
+                self._recycle_file(source, rel, expected=expected)
                 deleted.append(rel.as_posix())
                 self._prune(source.parent)
+            except LibraryFileChanged:
+                raise  # 仅带版本的单曲操作使用；路由返回 412。
             except Exception as e:  # 一个坏路径不该拖垮整批
                 failed.append({"path": raw, "error": f"{type(e).__name__}: {e}"})
         return {"deleted": deleted, "failed": failed}
@@ -88,7 +94,8 @@ class LibraryFiles:
     # ─── 改名 ─────────────────────────────────────────────
 
     def rename(self, path: str, title: Optional[str] = None,
-               artist: Optional[str] = None, album: Optional[str] = None) -> str:
+               artist: Optional[str] = None, album: Optional[str] = None, *,
+               expected: os.stat_result | None = None) -> str:
         """改文件**内嵌标签**（不是 Jellyfin 元数据，见 ADR-0001）。
 
         只写传了的字段，没传的一律不动。
@@ -103,26 +110,43 @@ class LibraryFiles:
         if not fields:
             raise LibraryFilesError("没有要修改的字段")
 
-        # easy=True 是必须的：裸 mutagen 对 MP3 走 ID3 帧名（TIT2/TPE1），
-        # 按 "title" 写会写错帧名。跟 library_index.read_tags 保持一致。
-        audio = MutagenFile(str(target), easy=True)
-        if audio is None or not hasattr(audio, "save"):
-            raise LibraryFilesError(f"读不出音频标签（可能不是音频文件）: {target.name}")
-        try:
-            for key, value in fields.items():
-                audio[key] = [value]
-            audio.save()
-        except Exception as e:
-            raise LibraryFilesError(f"写标签失败: {type(e).__name__}: {e}")
+        if expected is None:
+            readback = self._write_tags(target, fields)
+        else:
+            # 用同一个已核对的句柄读写标签；路径之后换成另一个文件也不会写错对象。
+            with target.open("r+b") as handle:
+                if not same_audio_file(expected, os.fstat(handle.fileno())):
+                    raise LibraryFileChanged()
+                readback = self._write_tags(handle, fields)
 
-        got = read_tags(target)
         for key, value in fields.items():
-            actual = _tag_value(got, key)
+            actual = _tag_value(readback, key)
             if actual != value:
                 raise LibraryFilesError(
                     f"写标签后校验不通过：{key} 期望 {value!r}，实际读到 {actual!r}"
                 )
         return target.relative_to(self._library).as_posix()
+
+    def _write_tags(self, target: Path | BinaryIO, fields: dict[str, str]) -> dict:
+        # easy=True 是必须的：裸 mutagen 对 MP3 走 ID3 帧名（TIT2/TPE1），
+        # 按 "title" 写会写错帧名。跟 library_index.read_tags 保持一致。
+        filething = str(target) if isinstance(target, Path) else target
+        audio = MutagenFile(filething, easy=True)
+        if audio is None or not hasattr(audio, "save"):
+            raise LibraryFilesError("读不出音频标签（可能不是音频文件）")
+        try:
+            for key, value in fields.items():
+                audio[key] = [value]
+            if isinstance(target, Path):
+                audio.save()
+                return read_tags(target)
+            target.seek(0)
+            audio.save(target)
+            target.seek(0)
+            verified = MutagenFile(target, easy=True)
+            return verified.tags if verified is not None and verified.tags is not None else {}
+        except Exception as e:
+            raise LibraryFilesError(f"写标签失败: {type(e).__name__}: {e}")
 
     # ─── 恢复 ─────────────────────────────────────────────
 
@@ -190,10 +214,13 @@ class LibraryFiles:
             raise LibraryFilesError(f"路径越出范围: {raw!r}")
         return resolved
 
-    def _recycle_file(self, source: Path, rel: Path) -> None:
+    def _recycle_file(self, source: Path, rel: Path, *, expected: os.stat_result | None = None) -> None:
         """挪一个文件进回收站，保持 rel 这个相对路径。"""
         destination = _free_path(self._recycle / rel)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        # 移动用路径（Windows 不允许普通打开的句柄同时被移动），贴近移动再核对一次。
+        if expected is not None and not same_audio_file(expected, source.lstat()):
+            raise LibraryFileChanged()
         shutil.move(str(source), str(destination))
         # shutil.move 保留原 mtime，那是文件的旧时间，不是删除时间；
         # 设置页要按「刚删的排前面」，所以这里改成现在。

@@ -401,6 +401,7 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
             loadLinked = { application.downloadLibrary.loadLinkedDownloads(it) },
             checkCatalog = { pairing, tracks -> application.downloadLibrary.checkLinkedCatalog(pairing, tracks) },
             loadDownloads = { application.companionDownloads.load(it) },
+            fileOpsKey = application.qqDownloadSettings()::pairedFileOpsKey,
         )
     }
     LaunchedEffect(trial) {
@@ -948,6 +949,7 @@ private fun MusicLibraryScreen(
 ) {
     val trialActive = companionTrial != null
     val trialPlaylists = companionTrial?.playlists?.collectAsStateWithLifecycle()?.value
+    val fileOps = companionTrial?.fileOps?.collectAsStateWithLifecycle()?.value ?: library.fileOps
     val retryPlaylists = if (companionTrial != null && (library.isOffline || session.errorMessage != null)) {
         companionTrial::retry
     } else companionTrial?.let { it::refreshPlaylists }
@@ -1118,14 +1120,22 @@ private fun MusicLibraryScreen(
     // 对话框收在本层函数末尾——只有这里同时拿得到 ViewModel 和播放器控制器。
     var renameTarget by remember { mutableStateOf<Track?>(null) }
     var deleteTarget by remember { mutableStateOf<List<Track>>(emptyList()) }
-    val trackFileOps = remember {
+    fun clearFileOpsMessage() {
+        if (companionTrial != null) companionTrial.clearFileOpsMessage() else viewModel.clearFileOpsMessage()
+    }
+    val trackFileOps = remember(companionTrial) {
         TrackFileOps(
+            canEdit = { track -> companionTrial?.canEditTrack(track) ?: true },
+            canDelete = { track, playingId ->
+                if (companionTrial == null) track.id != playingId
+                else !companionTrial.deleteBlockedByPlayback(track, playingId)
+            },
             onRename = {
-                viewModel.clearFileOpsMessage()
+                clearFileOpsMessage()
                 renameTarget = it
             },
             onDelete = {
-                viewModel.clearFileOpsMessage()
+                clearFileOpsMessage()
                 deleteTarget = listOf(it)
             }
         )
@@ -1276,7 +1286,7 @@ private fun MusicLibraryScreen(
     // SharedTransitionLayout 包住整个悬浮布局：迷你条小封面 ↔ 全屏页大封面共用
     // 同一 key 做 morph（打开/收起全屏页时封面跨布局连续飞行动画）。
     CompositionLocalProvider(
-        LocalTrackFileOps provides trackFileOps.takeUnless { trialActive },
+        LocalTrackFileOps provides trackFileOps.takeUnless { localDownloadsOnly },
         LocalMultiSelect provides multiSelect.takeUnless { trialActive },
         LocalCoverAccent provides coverAccentAnimated,
         LocalOfflineActive provides library.isOffline,
@@ -1325,15 +1335,7 @@ private fun MusicLibraryScreen(
                 val currentPage = s.saveablePageKey() == section.saveablePageKey()
                 Box(Modifier.fillMaxSize().transitionInput(currentPage && !showNowPlaying)) {
                 pageStates.SaveableStateProvider(s.saveablePageKey()) {
-                if (trialActive && (s == LibrarySection.Settings || s == LibrarySection.DownloadService)) {
-                    LibraryScreenScaffold(
-                        title = s.navLabel().orEmpty(),
-                        loadState = LoadState.Empty("电脑曲库试用目前支持歌曲、专辑、艺术家、搜索和手动下载"),
-                        actions = { TextButton(onClick = { goTo(LibrarySection.Tracks) }) { Text("打开歌曲") } },
-                        loading = {},
-                        content = {},
-                    )
-                } else when (s) {
+                when (s) {
                     LibrarySection.Discover -> DiscoverContent(
                         library = library,
                         session = session,
@@ -1458,7 +1460,8 @@ private fun MusicLibraryScreen(
                             onRefreshJobs = downloadViewModel::refreshJobs,
                             onFileOpsKeyInput = downloadViewModel::updateFileOpsKeyInput,
                             onSaveFileOpsKey = downloadViewModel::saveFileOpsKey,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize(),
+                            isCompanionTrial = trialActive,
                         )
                     }
                     is LibrarySection.AlbumDetail -> AlbumDetailContent(
@@ -1558,8 +1561,9 @@ private fun MusicLibraryScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                     LibrarySection.Settings -> SettingsContent(
-                        fileOps = library.fileOps,
+                        fileOps = fileOps,
                         viewModel = viewModel,
+                        companionTrial = companionTrial,
                         playback = playback,
                         onPlaybackIntent = playbackSession::dispatch,
                         playbackEvents = playbackSession.events,
@@ -1751,10 +1755,12 @@ private fun MusicLibraryScreen(
     TrackFileOpsDialogs(
         renameTarget = renameTarget,
         deleteTarget = deleteTarget,
-        fileOps = library.fileOps,
+        fileOps = fileOps,
         onRename = { target, title, artist, album ->
             snackbarScope.launch {
-                if (viewModel.renameTrack(target, title, artist, album)) {
+                val saved = if (companionTrial != null) companionTrial.renameTrack(target, title, artist, album)
+                    else viewModel.renameTrack(target, title, artist, album)
+                if (saved) {
                     renameTarget = null
                     snackbarHostState.showSnackbar("已保存")
                 }
@@ -1764,7 +1770,10 @@ private fun MusicLibraryScreen(
             snackbarScope.launch {
                 if (targets.size == 1) {
                     val target = targets.first()
-                    if (viewModel.deleteTrack(target)) {
+                    val deleted = if (companionTrial != null) {
+                        companionTrial.deleteTrack(target) { playbackSession.state.value.currentMediaItem?.mediaId }
+                    } else viewModel.deleteTrack(target)
+                    if (deleted) {
                         playbackSession.dispatch(PlaybackIntent.RemoveFromQueue(setOf(target.id)))
                         deleteTarget = emptyList()
                         snackbarHostState.showSnackbar("已删除，可在设置页的回收站恢复")
@@ -1956,7 +1965,7 @@ private fun GlassChipBar(
                     )
                 }
             }
-            // 右：「更多」。只收设置和退出登录；菜单项先关菜单再动作，避免菜单盖在新页面上。
+            // 右：「更多」。两种来源共用设置入口；退出操作仍按来源区分。
             Box {
                 IconButton(
                     onClick = { moreMenuExpanded = true },
@@ -1968,14 +1977,14 @@ private fun GlassChipBar(
                     expanded = moreMenuExpanded,
                     onDismissRequest = { moreMenuExpanded = false }
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("设置") },
+                        onClick = {
+                            moreMenuExpanded = false
+                            onShowSettings()
+                        }
+                    )
                     if (onExitTrial == null) {
-                        DropdownMenuItem(
-                            text = { Text("设置") },
-                            onClick = {
-                                moreMenuExpanded = false
-                                onShowSettings()
-                            }
-                        )
                         DropdownMenuItem(
                             text = { Text("退出登录") },
                             onClick = {
@@ -2158,6 +2167,8 @@ internal fun LazyListScope.trackList(
  * 五个列表页共用同一组回调，专辑详情 / 播放列表详情 / 搜索 / 发现页的长按菜单一并生效。
  * null = 菜单里不显示这两项。 */
 private class TrackFileOps(
+    val canEdit: (Track) -> Boolean,
+    val canDelete: (Track, String?) -> Boolean,
     val onRename: (Track) -> Unit,
     val onDelete: (Track) -> Unit
 )
@@ -2567,7 +2578,7 @@ private fun TrackContextMenu(
                             onClick = { closeAnd { onOpenAlbum(album) } },
                         )
                     }
-                    fileOps?.let { ops ->
+                    fileOps?.takeIf { it.canEdit(track) }?.let { ops ->
                         StaggeredMenuItem(
                             visible = menuItemVisible,
                             delayMs = 40,
@@ -2576,7 +2587,7 @@ private fun TrackContextMenu(
                             onClick = { closeAnd { ops.onRename(track) } }
                         )
                         // 正在播的那首删除置灰：文件没了播放器缓冲还在，是诡异 bug 高发区（spec 铁律 3）
-                        val deleteEnabled = track.id != currentTrackId
+                        val deleteEnabled = ops.canDelete(track, currentTrackId)
                         StaggeredMenuItem(
                             visible = menuItemVisible,
                             delayMs = 80,
@@ -3982,6 +3993,7 @@ private fun PlaylistDetailContent(
 private fun SettingsContent(
     fileOps: FileOpsState,
     viewModel: JellyfinViewModel,
+    companionTrial: CompanionLibraryTrial?,
     playback: PlaybackUiState,
     onPlaybackIntent: (PlaybackIntent) -> Boolean,
     playbackEvents: SharedFlow<PlaybackEvent>,
@@ -4195,16 +4207,27 @@ private fun SettingsContent(
                 )
             }
         }
-        SurfaceCard(onClick = onOpenCompanionLibrary) {
-            Text("电脑曲库（试用）", style = MaterialTheme.typography.titleMedium)
-            Text("不用 Jellyfin，直接播放电脑上的歌", style = MaterialTheme.typography.labelSmall)
+        if (companionTrial == null) {
+            SurfaceCard(onClick = onOpenCompanionLibrary) {
+                Text("电脑曲库（试用）", style = MaterialTheme.typography.titleMedium)
+                Text("不用 Jellyfin，直接播放电脑上的歌", style = MaterialTheme.typography.labelSmall)
+            }
         }
         // 回收站：删除的歌都先挪到这里（E:\file\Te_Music_deleted），能恢复、能真清空。
         SectionHeader("存储", SectionHeaderStyle.Section)
-        SurfaceCard { RecycleBinSection(fileOps = fileOps, viewModel = viewModel) }
-        // 下载（ADR-0007）：占用 + 首数 + 「已下载」入口。没有清空按钮——没有一键清空。
         SurfaceCard {
-            DownloadsSection(viewModel = viewModel, onOpenCachedCopies = onOpenCachedCopies)
+            RecycleBinSection(
+                fileOps = fileOps,
+                onLoad = companionTrial?.let { it::loadRecycle } ?: viewModel::loadRecycle,
+                onRefresh = companionTrial?.let { it::loadRecycle },
+                onRestore = companionTrial?.let { it::restoreRecycle } ?: viewModel::restoreRecycle,
+                onPurge = companionTrial?.let { it::purgeRecycle } ?: viewModel::purgeRecycle,
+            )
+        }
+        // 下载（ADR-0007）：原设置保留统计；试用不读取原账号的下载统计。
+        SurfaceCard {
+            if (companionTrial == null) DownloadsSection(viewModel = viewModel, onOpenCachedCopies = onOpenCachedCopies)
+            else TextButton(onClick = onOpenCachedCopies) { Text("已下载") }
         }
     }
 }
@@ -4296,9 +4319,15 @@ private fun AppearanceSection(themePreferences: ThemePreferences, seedSource: Th
 /** 设置页的回收站区块：列表 + 单条恢复 + 清空（唯一不可逆的操作，二次确认写明后果）。
  * 只读 [FileOpsState]（#15）：回收站与单曲删除/改名同属 PC 伴生服务的界面状态。 */
 @Composable
-private fun RecycleBinSection(fileOps: FileOpsState, viewModel: JellyfinViewModel) {
+private fun RecycleBinSection(
+    fileOps: FileOpsState,
+    onLoad: () -> Unit,
+    onRefresh: (() -> Unit)?,
+    onRestore: (String) -> Unit,
+    onPurge: () -> Unit,
+) {
     // 每次进设置页重拉一次：删除/恢复随时会改变回收站内容，不留旧值。
-    LaunchedEffect(Unit) { viewModel.loadRecycle() }
+    LaunchedEffect(Unit) { onLoad() }
     var showPurgeConfirm by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth(),
@@ -4314,9 +4343,12 @@ private fun RecycleBinSection(fileOps: FileOpsState, viewModel: JellyfinViewMode
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (onRefresh != null) {
+                TextButton(onClick = onRefresh, enabled = !fileOps.isRecycleLoading && !fileOps.isBusy) { Text("刷新") }
+            }
             TextButton(
                 onClick = { showPurgeConfirm = true },
-                enabled = fileOps.recycleFiles.isNotEmpty() && !fileOps.isBusy
+                enabled = fileOps.recycleFiles.isNotEmpty() && !fileOps.isBusy && !fileOps.isRecycleLoading
             ) { Text("清空", color = MaterialTheme.colorScheme.error) }
         }
         when {
@@ -4355,7 +4387,7 @@ private fun RecycleBinSection(fileOps: FileOpsState, viewModel: JellyfinViewMode
                             )
                         }
                         TextButton(
-                            onClick = { viewModel.restoreRecycle(file.relPath) },
+                            onClick = { onRestore(file.relPath) },
                             enabled = !fileOps.isBusy
                         ) { Text("恢复") }
                     }
@@ -4377,7 +4409,7 @@ private fun RecycleBinSection(fileOps: FileOpsState, viewModel: JellyfinViewMode
                     enabled = !fileOps.isBusy,
                     onClick = {
                         showPurgeConfirm = false
-                        viewModel.purgeRecycle()
+                        onPurge()
                     }
                 ) { Text("清空（不可恢复）", color = MaterialTheme.colorScheme.error) }
             },

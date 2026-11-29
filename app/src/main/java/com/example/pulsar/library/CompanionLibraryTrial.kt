@@ -9,6 +9,8 @@ import com.example.pulsar.data.companion.CompanionDiscoverSection.MostPlayed
 import com.example.pulsar.data.companion.CompanionLibraryConnection
 import com.example.pulsar.data.companion.CompanionLibraryError
 import com.example.pulsar.data.companion.CompanionPlaylist
+import com.example.pulsar.data.libraryfiles.LibraryFilesDataSource
+import com.example.pulsar.data.libraryfiles.LibraryFilesError
 import com.example.pulsar.domain.model.Album
 import com.example.pulsar.domain.model.Playlist
 import com.example.pulsar.domain.model.SearchResults
@@ -21,8 +23,10 @@ import com.example.pulsar.download.isCompanionDownloadMediaId
 import com.example.pulsar.offline.offlineUnplayableReason
 import com.example.pulsar.playback.PlaybackGate
 import com.example.pulsar.playback.PlaybackReportIdentity
+import com.example.pulsar.state.FileOpsState
 import com.example.pulsar.state.LibrarySectionKey
 import com.example.pulsar.state.SearchState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +84,11 @@ internal class CompanionLibraryTrial(
     private val loadLinked: suspend (String) -> List<LinkedDownload> = { emptyList() },
     private val checkCatalog: suspend (String, List<Track>) -> Unit = { _, _ -> },
     private val loadDownloads: suspend (String) -> List<CompanionDownloadedAlbum> = { emptyList() },
+    private val fileOpsKey: suspend (String) -> String = { "" },
 ) : PlaybackGate {
+    private val _fileOps = MutableStateFlow(FileOpsState())
+    val fileOps = _fileOps.asStateFlow()
+    private var fileOpsGeneration = 0L
     private val _state = MutableStateFlow(CompanionLibraryTrialState())
     val state = _state.asStateFlow()
 
@@ -123,6 +131,7 @@ internal class CompanionLibraryTrial(
 
     fun leave() {
         active = false
+        resetFileOps()
         loadJob?.cancel()
         loadJob = null
         searchJob?.cancel()
@@ -176,6 +185,7 @@ internal class CompanionLibraryTrial(
             searchJob?.cancel()
             cancelDiscoverLoads()
             resetPlaylists()
+            resetFileOps()
             pairingScope = null
             onlineTracks = null
             links = emptyMap()
@@ -194,6 +204,7 @@ internal class CompanionLibraryTrial(
         val pairing = connection.savedScopeOrNull()
         if (pairing != pairingScope) {
             resetPlaylists()
+            resetFileOps()
             _state.value = state.value.copy(discover = CompanionDiscoverState())
         }
         if (pairing != null && catalog != null) checkCatalog(pairing, catalog)
@@ -279,6 +290,153 @@ internal class CompanionLibraryTrial(
     private fun onlineScope(): String? {
         val current = state.value
         return pairingScope.takeIf { active && !current.isLoading && !current.isOffline && current.error == null }
+    }
+
+    fun clearFileOpsMessage() {
+        _fileOps.value = fileOps.value.copy(message = null)
+    }
+
+    fun canEditTrack(track: Track): Boolean = onlineScope() != null &&
+        track.sourceRevision != null && state.value.contains(track)
+
+    suspend fun renameTrack(track: Track, title: String?, artist: String? = null, album: String? = null): Boolean =
+        editFile(track) { id, revision -> renameTrack(id, revision, title, artist, album) }
+
+    fun deleteBlockedByPlayback(track: Track, playingId: String?): Boolean =
+        track.id == playingId || copies[playingId]?.track?.id == track.id
+
+    suspend fun deleteTrack(track: Track, playingId: () -> String?): Boolean =
+        editFile(track) { id, revision ->
+            if (deleteBlockedByPlayback(track, playingId())) throw FileEditBlocked()
+            // 只动电脑文件；完整副本仍由「已下载」管理。
+            deleteTrack(id, revision)
+        }
+
+    private class FileEditBlocked : IllegalStateException()
+
+    fun loadRecycle() = recycleRequest(loading = true) { api ->
+        val files = api.recycle().getOrThrow().files
+        { state: FileOpsState -> state.copy(recycleFiles = files) }
+    }
+
+    fun restoreRecycle(relPath: String) = recycleRequest { api ->
+        val restored = api.restore(listOf(relPath)).getOrThrow().restored
+        val update: (FileOpsState) -> FileOpsState = { state ->
+            if (relPath in restored) {
+                refreshAfterFileChange()
+                state.copy(recycleFiles = state.recycleFiles.filterNot { it.relPath == relPath }, recycleMessage = "已恢复到原位置")
+            } else {
+                state.copy(recycleMessage = "恢复失败，原位置可能已有同名文件")
+            }
+        }
+        update
+    }
+
+    fun purgeRecycle() = recycleRequest { api ->
+        val purged = api.purge().getOrThrow().purged
+        { state: FileOpsState -> state.copy(recycleFiles = emptyList(), recycleMessage = "已清空（$purged 个文件）") }
+    }
+
+    private fun recycleRequest(
+        loading: Boolean = false,
+        request: suspend (LibraryFilesDataSource) -> (FileOpsState) -> FileOpsState,
+    ) {
+        val previous = fileOps.value
+        if (previous.isBusy || previous.isRecycleLoading) return
+        // 回收站不依赖曲库已扫描完；配对地址和文件操作密钥独立于 QQ 凭证。
+        val pairing = pairingScope?.takeIf { active } ?: return
+        val generation = fileOpsGeneration
+        _fileOps.value = previous.copy(isBusy = !loading, isRecycleLoading = loading, recycleMessage = null)
+        scope.launch(dispatcher) {
+            try {
+                val api = fileOpsApi(pairing)
+                currentCoroutineContext().ensureActive()
+                if (generation != fileOpsGeneration) return@launch
+                val complete = request(api)
+                currentCoroutineContext().ensureActive()
+                if (generation == fileOpsGeneration) _fileOps.value = complete(fileOps.value)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation == fileOpsGeneration) _fileOps.value = fileOps.value.copy(recycleMessage = fileOpsMessage(error))
+            } finally {
+                if (generation == fileOpsGeneration) {
+                    val current = fileOps.value
+                    _fileOps.value = if (loading) current.copy(isRecycleLoading = false) else current.copy(isBusy = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun editFile(
+        track: Track,
+        edit: suspend LibraryFilesDataSource.(String, String) -> Result<Unit>,
+    ): Boolean {
+        if (fileOps.value.isBusy) return false
+        val pairing = onlineScope()
+        val id = pairing?.let { connection.fileEditId(it, track.id) }
+        val revision = track.sourceRevision
+        if (pairing == null || id == null || revision == null || !canEditTrack(track)) {
+            _fileOps.value = fileOps.value.copy(message = "曲目已变化或电脑曲库不可用，请刷新后再操作")
+            return false
+        }
+        val generation = fileOpsGeneration
+        _fileOps.value = fileOps.value.copy(isBusy = true, message = null)
+        return try {
+            val api = fileOpsApi(pairing)
+            if (generation != fileOpsGeneration) return false
+            if (!canEditTrack(track)) {
+                _fileOps.value = fileOps.value.copy(message = "曲目已变化或电脑曲库不可用，请刷新后再操作")
+                return false
+            }
+            api.edit(id, revision).getOrThrow()
+            currentCoroutineContext().ensureActive()
+            if (generation != fileOpsGeneration) return false
+            refreshAfterFileChange()
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (generation == fileOpsGeneration) {
+                _fileOps.value = fileOps.value.copy(message = fileOpsMessage(error))
+            }
+            false
+        } finally {
+            if (generation == fileOpsGeneration) _fileOps.value = fileOps.value.copy(isBusy = false)
+        }
+    }
+
+    private fun resetFileOps() {
+        fileOpsGeneration++
+        _fileOps.value = FileOpsState()
+    }
+
+    private suspend fun fileOpsApi(pairing: String): LibraryFilesDataSource {
+        val url = state.value.serviceUrl ?: throw CompanionLibraryError.InvalidPairing
+        val key = fileOpsKey(url)
+        currentCoroutineContext().ensureActive()
+        if (key.isBlank()) throw LibraryFilesError.Unauthorized("")
+        return connection.fileOps(pairing, key) ?: throw CompanionLibraryError.InvalidPairing
+    }
+
+    private fun refreshAfterFileChange() {
+        // 已在途的读取可能拿到操作前的清单，不能占掉这次刷新。
+        loadJob?.cancel()
+        loadJob = null
+        refreshDiscover()
+    }
+
+    private fun fileOpsMessage(error: Throwable): String = when (error) {
+        is FileEditBlocked -> "正在播放的歌曲不能删除"
+        is LibraryFilesError.Unauthorized -> "请在「设置 → QQ 音乐导入」中检查这台电脑的文件操作密钥"
+        is LibraryFilesError.ServiceUnreachable -> "连不上电脑，文件操作未确认，请刷新后检查"
+        is LibraryFilesError.Http -> when (error.statusCode) {
+            404 -> "曲目不存在，请刷新曲库"
+            412 -> "电脑上的文件已变化，请刷新曲库"
+            503 -> "电脑未启用文件操作，请检查密钥文件和目录权限后重启服务"
+            else -> "文件操作失败（${error.statusCode}）"
+        }
+        else -> "文件操作未完成，请刷新后重试"
     }
 
     private fun resetPlaylists() {

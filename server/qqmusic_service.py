@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
+import os
 import queue
 import re
 import requests
@@ -47,8 +48,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from library_files import LibraryFiles, LibraryFilesError  # noqa: E402
-from library_index import DEFAULT_LIBRARY_ROOT, LibraryIndex  # noqa: E402
+from library_files import LibraryFileChanged, LibraryFiles, LibraryFilesError  # noqa: E402
+from library_index import DEFAULT_LIBRARY_ROOT, LibraryIndex, audio_revision  # noqa: E402
 from pc_library import library_router  # noqa: E402
 
 # ---- 常量 ----
@@ -101,36 +102,39 @@ app.include_router(library_router(_library_index, Path(__file__).resolve().with_
 KEY_FILE = Path(__file__).resolve().parent / ".file_ops_key"
 
 
-def _load_or_create_key() -> str:
-    """密钥：文件里有就用，没有就生成一个写进去。
-
-    写不进去（目录只读、被占用）不能把服务带崩——搜索下载不该被这把锁连累。
-    退化成每次重启换一把的内存密钥，危险接口照样是锁着的。
-    """
+def _load_or_create_key() -> str | None:
+    """密钥文件不可用时，只关闭文件操作；不改变已有文件或拖累浏览、导入。"""
     try:
-        if KEY_FILE.exists():
+        try:
             key = KEY_FILE.read_text(encoding="utf-8").strip()
-            if key:
-                return key
-        key = secrets.token_urlsafe(24)
-        KEY_FILE.write_text(key, encoding="utf-8")
+        except FileNotFoundError:
+            key = secrets.token_urlsafe(24)
+            try:
+                with KEY_FILE.open("x", encoding="utf-8") as file:
+                    file.write(key)
+            except FileExistsError:
+                key = KEY_FILE.read_text(encoding="utf-8").strip()
+        if not key:
+            raise ValueError("文件操作密钥为空")
         return key
-    except OSError as e:
-        log.warning("文件操作密钥读写失败，本次运行改用临时密钥: %s", e)
-        return secrets.token_urlsafe(24)
+    except (OSError, ValueError):
+        log.warning("文件操作未启用：请检查密钥文件以及目录权限后重启服务：%s", KEY_FILE)
+        return None
 
 
-_file_ops_key = _load_or_create_key()
+# 只在服务真正启动时读写密钥；导入模块（例如临时曲库测试）不碰真实配置。
+_file_ops_key: str | None = None
 
 
 def require_key(x_pulsar_key: Optional[str] = Header(None)) -> None:
     """危险接口的锁。App 在设置页填一次，之后每个请求带上 `X-Pulsar-Key`。"""
+    if _file_ops_key is None:
+        raise HTTPException(503, "文件操作未启用：请检查电脑上的密钥文件和目录权限，再重启服务")
     given = (x_pulsar_key or "").encode("utf-8")
     # 按字节比：HTTP 头能塞进非 ASCII 字符，compare_digest 遇到 str 里的
     # 非 ASCII 会直接抛 TypeError，那会把 401 变成 500。
     if not given or not secrets.compare_digest(given, _file_ops_key.encode("utf-8")):
-        raise HTTPException(401, "文件操作密钥不正确：请填 App 设置页里那把，"
-                                 "或看电脑端服务启动日志打印的密钥")
+        raise HTTPException(401, "文件操作密钥不正确：请在 App 设置页填写电脑上 .file_ops_key 文件里的密钥")
 
 
 # ─── 曲库去重 ─────────────────────────────────────────────
@@ -170,12 +174,15 @@ def _note_downloaded(final_path: Optional[str]) -> None:
 
     单独兜异常：索引是贴心助手，它的 bug 不能让下载成功的任务被标成失败。
     """
-    if not final_path:
-        return
     try:
-        _library_index.note_downloaded(Path(final_path))
+        if final_path:
+            with _file_write_lock:
+                _library_index.note_downloaded(Path(final_path))
+        else:
+            # 导入已成功但工具没输出可识别的归档路径，仍让手动刷新立即看见新歌。
+            _library_index.refresh()
     except Exception:
-        log.exception("并入曲库索引失败: %s", final_path)
+        log.exception("导入后更新曲库索引失败")
 
 
 # ─── 凭证 ─────────────────────────────────────────────────
@@ -301,7 +308,7 @@ def _parse_final_path(captured: str, output_root: Path) -> Optional[str]:
     rel = m.group(1).strip()
     final = (output_root / rel).resolve()
     # 防御：确认解析出的路径真的存在且在曲库内
-    if final.exists() and output_root.resolve() in final.parents:
+    if final.is_file() and output_root.resolve() in final.parents:
         return str(final)
     return None
 
@@ -479,12 +486,15 @@ class LibraryPathsBody(BaseModel):
     paths: list[str]
 
 
-class LibraryRenameBody(BaseModel):
-    path: str
+class LibraryTagBody(BaseModel):
     # 只写传了的字段，没传的一律不动
     title: Optional[str] = None
     artist: Optional[str] = None
     album: Optional[str] = None
+
+
+class LibraryRenameBody(LibraryTagBody):
+    path: str
 
 
 # ─── 路由 ─────────────────────────────────────────────────
@@ -782,10 +792,11 @@ def retry_credential() -> dict:
 
 # ─── 曲库文件管理（危险接口，全部要密钥） ──────────────────
 #
-# 下面五个是**全服务仅有的会改动用户文件的路由**，所以每一个都挂了 require_key。
-# 上面的搜索、下载、任务查询一律不挂——密钥对不上时那些必须照常能用。
+# 下面的曲库文件管理路由全部挂 require_key；搜索、导入和任务查询不挂。
 
 # **这是全服务唯一会动用户数据的入口**。构造函数不碰磁盘。
+# 伴生服务内的文件写操作串行：不能让两个请求同时核对同一个旧版本再各自修改。
+_file_write_lock = threading.Lock()
 _library_files = LibraryFiles(LIBRARY_ROOT)
 
 
@@ -807,36 +818,79 @@ def _refresh_library_index() -> None:
 @app.post("/api/library/delete", dependencies=[Depends(require_key)])
 def library_delete(body: LibraryPathsBody) -> dict:
     """删除 = 挪进回收站（ADR-0002），不是真删。"""
-    result = _library_files.delete(body.paths)
-    if result["deleted"]:
-        _refresh_library_index()
-    return result
+    with _file_write_lock:
+        result = _library_files.delete(body.paths)
+        if result["deleted"]:
+            _refresh_library_index()
+        return result
 
 
 @app.post("/api/library/rename", dependencies=[Depends(require_key)])
 def library_rename(body: LibraryRenameBody) -> dict:
     """改名 = 写文件**内嵌标签**，不是改 Jellyfin 元数据（ADR-0001）。"""
-    try:
-        path = _library_files.rename(body.path, title=body.title,
-                                     artist=body.artist, album=body.album)
-    except LibraryFilesError as e:
-        raise HTTPException(400, str(e))
-    _refresh_library_index()
-    return {"ok": True, "path": path}
+    with _file_write_lock:
+        try:
+            path = _library_files.rename(body.path, title=body.title,
+                                         artist=body.artist, album=body.album)
+        except LibraryFilesError as e:
+            raise HTTPException(400, str(e))
+        _refresh_library_index()
+        return {"ok": True, "path": path}
+
+
+def _file_for_edit(track_id: str, if_match: str | None) -> tuple[Path, os.stat_result]:
+    """只允许改用户在清单中选中的文件版本，不接收客户端路径。"""
+    file = _library_index.audio_file(track_id)
+    if file is None:
+        raise HTTPException(404, "曲目不存在，请刷新曲库")
+    path, info = file
+    if if_match != f'"{audio_revision(info)}"':
+        raise HTTPException(412, "电脑上的文件已变化，请刷新曲库")
+    return path, info
+
+
+@app.post("/api/library/tracks/{track_id}/rename", dependencies=[Depends(require_key)])
+def library_rename_track(track_id: str, body: LibraryTagBody, if_match: str | None = Header(None)) -> dict:
+    with _file_write_lock:
+        path, info = _file_for_edit(track_id, if_match)
+        try:
+            _library_files.rename(str(path), **body.model_dump(), expected=info)
+        except LibraryFileChanged:
+            raise HTTPException(412, "电脑上的文件已变化，请刷新曲库") from None
+        except (LibraryFilesError, OSError):
+            raise HTTPException(400, "未能修改内嵌标签") from None
+        _refresh_library_index()
+        return {"ok": True}
+
+
+@app.post("/api/library/tracks/{track_id}/delete", dependencies=[Depends(require_key)])
+def library_delete_track(track_id: str, if_match: str | None = Header(None)) -> dict:
+    with _file_write_lock:
+        path, info = _file_for_edit(track_id, if_match)
+        try:
+            result = _library_files.delete([str(path)], expected=info)
+        except LibraryFileChanged:
+            raise HTTPException(412, "电脑上的文件已变化，请刷新曲库") from None
+        if not result["deleted"]:
+            raise HTTPException(400, "未能将曲目移到回收站")
+        _refresh_library_index()
+        return {"deleted": True}
 
 
 @app.get("/api/library/recycle", dependencies=[Depends(require_key)])
 def library_recycle() -> dict:
-    files = _library_files.list_recycle()
-    return {"files": files, "total_size": sum(f["size"] for f in files)}
+    with _file_write_lock:
+        files = _library_files.list_recycle()
+        return {"files": files, "total_size": sum(f["size"] for f in files)}
 
 
 @app.post("/api/library/recycle/restore", dependencies=[Depends(require_key)])
 def library_restore(body: LibraryPathsBody) -> dict:
-    result = _library_files.restore(body.paths)
-    if result["restored"]:
-        _refresh_library_index()
-    return result
+    with _file_write_lock:
+        result = _library_files.restore(body.paths)
+        if result["restored"]:
+            _refresh_library_index()
+        return result
 
 
 @app.post("/api/library/recycle/purge", dependencies=[Depends(require_key)])
@@ -845,7 +899,8 @@ def library_purge() -> dict:
 
     不刷索引：清空的只是回收站，曲库那边一个文件都没动。
     """
-    return {"purged": _library_files.purge()}
+    with _file_write_lock:
+        return {"purged": _library_files.purge()}
 
 
 def _start_index_scan() -> None:
@@ -864,8 +919,10 @@ def _start_index_scan() -> None:
 
 @app.on_event("startup")
 def _startup() -> None:
-    # 用户要从这里抄到 App 里，所以密钥得显眼地打出来
-    log.info("文件操作密钥: %s        （存在 %s，App 设置页填这个）", _file_ops_key, KEY_FILE)
+    global _file_ops_key
+    _file_ops_key = _load_or_create_key()
+    if _file_ops_key is not None:
+        log.info("文件操作密钥文件: %s（在 App 的「设置 → QQ 音乐导入」中填写）", KEY_FILE)
     threading.Thread(target=_worker, name="download-worker", daemon=True).start()
     threading.Thread(target=_start_index_scan, name="library-index-startup", daemon=True).start()
 

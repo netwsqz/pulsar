@@ -39,7 +39,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -107,6 +109,165 @@ class CompanionLibraryTrialTest {
             assertEquals(List(2) { "http://192.168.1.8:8900/api/library/tracks/$id/audio" }, requestedUrls)
             assertEquals(listOf("http://192.168.1.8:8900/api/library/tracks"), listRequests)
             playback.close()
+        }
+    }
+
+    @Test
+    fun `试用曲库改内嵌标签使用配对电脑上的文件操作密钥 并刷新歌曲和搜索`() = runTest {
+        val store = CompanionPairingStore(PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        })
+        val oldRevision = "a".repeat(64)
+        val newRevision = "b".repeat(64)
+        var title = "原曲名"
+        var revision = oldRevision
+        HttpClient(MockEngine { request ->
+            assertEquals("192.168.1.8", request.url.host)
+            when (request.url.encodedPath) {
+                "/api/library/tracks" -> {
+                    assertEquals("Bearer test-key", request.headers[HttpHeaders.Authorization])
+                    assertNull(request.headers["X-Pulsar-Key"])
+                    respond("""{"tracks":[{"id":"$id","title":"$title","artist":"歌手","album":"专辑","revision":"$revision"}]}""")
+                }
+                "/api/library/tracks/$id/rename" -> {
+                    assertEquals("file-ops-test", request.headers["X-Pulsar-Key"])
+                    assertNull(request.headers[HttpHeaders.Authorization])
+                    assertEquals("\"$oldRevision\"", request.headers[HttpHeaders.IfMatch])
+                    assertEquals("""{"title":"新曲名"}""", (request.body as TextContent).text)
+                    title = "新曲名"
+                    revision = newRevision
+                    respond("""{"ok":true}""")
+                }
+                else -> error("请求了不相关的接口：${request.url.encodedPath}")
+            }
+        }).use { client ->
+            val connection = CompanionLibraryConnection(client, store)
+            connection.pair("192.168.1.8", "test-key").getOrThrow()
+            val trial = CompanionLibraryTrial(
+                connection, backgroundScope, StandardTestDispatcher(testScheduler),
+                fileOpsKey = { url ->
+                    assertEquals("http://192.168.1.8:8900", url)
+                    "file-ops-test"
+                },
+            )
+            trial.enter()
+            val original = trial.state.first { !it.isLoading }.tracks!!.single()
+            trial.updateSearchQuery("曲名")
+            advanceTimeBy(LIBRARY_SEARCH_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(listOf(original), trial.state.value.search.results?.tracks)
+
+            assertTrue(trial.renameTrack(original, title = "新曲名"))
+            val refreshed = trial.state.first { !it.isLoading }.tracks!!.single()
+            assertEquals(original.id, refreshed.id)
+            assertEquals("新曲名", refreshed.title)
+            assertEquals(newRevision, refreshed.sourceRevision)
+            advanceTimeBy(LIBRARY_SEARCH_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(listOf(refreshed), trial.state.value.search.results?.tracks)
+        }
+    }
+
+    @Test
+    fun `文件操作拒绝当前播放项及错误密钥 不改曲库 成功移到回收站后还能恢复`() = runTest {
+        val store = CompanionPairingStore(PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        })
+        val revision = "a".repeat(64)
+        var removed = false
+        var key = "wrong-file-key"
+        val relPath = "歌手/专辑/曲名.flac"
+        HttpClient(MockEngine { request ->
+            val route = request.url.encodedPath
+            if (route == "/api/library/tracks") {
+                assertEquals("Bearer test-key", request.headers[HttpHeaders.Authorization])
+                respond(if (removed) """{"tracks":[]}""" else
+                    """{"tracks":[{"id":"$id","title":"曲名","artist":"歌手","album":"专辑","revision":"$revision"}]}""")
+            } else {
+                assertNull(request.headers[HttpHeaders.Authorization])
+                if (request.headers["X-Pulsar-Key"] != "file-ops-test") {
+                    respond("", HttpStatusCode.Unauthorized)
+                } else when (route) {
+                    "/api/library/tracks/$id/delete" -> {
+                        assertEquals("\"$revision\"", request.headers[HttpHeaders.IfMatch])
+                        removed = true
+                        respond("""{"deleted":true}""")
+                    }
+                    "/api/library/recycle" -> respond("""{"files":[{"rel_path":"$relPath"}]}""")
+                    "/api/library/recycle/restore" -> {
+                        assertEquals("""{"paths":["$relPath"]}""", (request.body as TextContent).text)
+                        removed = false
+                        respond("""{"restored":["$relPath"]}""")
+                    }
+                    else -> error("不应请求 $route")
+                }
+            }
+        }).use { client ->
+            val connection = CompanionLibraryConnection(client, store)
+            connection.pair("192.168.1.8", "test-key").getOrThrow()
+            val trial = CompanionLibraryTrial(connection, backgroundScope, StandardTestDispatcher(testScheduler), fileOpsKey = { key })
+            trial.enter()
+            val original = trial.state.first { !it.isLoading }.tracks!!.single()
+            assertEquals(false, trial.deleteTrack(original) { original.id })
+            assertTrue(trial.fileOps.value.message.orEmpty().contains("正在播放"))
+            assertEquals(false, trial.deleteTrack(original) { null })
+            assertTrue(trial.fileOps.value.message.orEmpty().contains("文件操作密钥"))
+            assertEquals(listOf(original), trial.state.value.tracks)
+            assertEquals(false, trial.state.value.isOffline)
+            assertEquals(false, trial.state.value.needsPairing)
+
+            key = "file-ops-test"
+            assertTrue(trial.deleteTrack(original) { null })
+            assertEquals(emptyList<Track>(), trial.state.first { !it.isLoading }.tracks)
+            trial.loadRecycle()
+            assertEquals(relPath, trial.fileOps.first { it.recycleFiles.isNotEmpty() }.recycleFiles.single().relPath)
+            trial.restoreRecycle(relPath)
+            assertEquals(listOf(original), trial.state.first { it.tracks == listOf(original) }.tracks)
+            assertTrue(trial.fileOps.value.recycleFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun `回收站读取先返回不会让进行中的改名可以再次提交`() = runTest {
+        val store = CompanionPairingStore(PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        })
+        val recycleStarted = CompletableDeferred<Unit>()
+        val releaseRecycle = CompletableDeferred<Unit>()
+        val renameStarted = CompletableDeferred<Unit>()
+        val releaseRename = CompletableDeferred<Unit>()
+        val revision = "a".repeat(64)
+        HttpClient(MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/api/library/tracks" -> respond("""{"tracks":[{"id":"$id","title":"歌曲","artist":"歌手","album":"专辑","revision":"$revision"}]}""")
+                "/api/library/recycle" -> {
+                    recycleStarted.complete(Unit)
+                    releaseRecycle.await()
+                    respond("""{"files":[]}""")
+                }
+                "/api/library/tracks/$id/rename" -> {
+                    renameStarted.complete(Unit)
+                    releaseRename.await()
+                    respond("""{"ok":true}""")
+                }
+                else -> error("不应请求 ${request.url.encodedPath}")
+            }
+        }).use { client ->
+            val connection = CompanionLibraryConnection(client, store)
+            connection.pair("192.168.1.8", "test-key").getOrThrow()
+            val trial = CompanionLibraryTrial(connection, backgroundScope, StandardTestDispatcher(testScheduler), fileOpsKey = { "file-key" })
+            trial.enter()
+            val track = trial.state.first { !it.isLoading }.tracks!!.single()
+            trial.loadRecycle()
+            recycleStarted.await()
+            val rename = async { trial.renameTrack(track, title = "新名字") }
+            renameStarted.await()
+            releaseRecycle.complete(Unit)
+            val afterRead = trial.fileOps.first { !it.isRecycleLoading }
+            assertTrue(afterRead.isBusy)
+            assertEquals(false, trial.renameTrack(track, title = "第二次提交"))
+            releaseRename.complete(Unit)
+            assertTrue(rename.await())
         }
     }
 

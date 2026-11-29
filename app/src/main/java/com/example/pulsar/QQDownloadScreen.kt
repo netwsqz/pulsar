@@ -86,7 +86,8 @@ internal fun DownloadServiceScreen(
     onRefreshJobs: () -> Unit,
     onFileOpsKeyInput: (String) -> Unit,
     onSaveFileOpsKey: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isCompanionTrial: Boolean = false,
 ) {
     LazyColumn(
         modifier
@@ -124,7 +125,7 @@ internal fun DownloadServiceScreen(
             }
         }
         if (!state.service.serviceReachable || state.service.serviceUrl.isBlank()) {
-            item(key = "serviceStatus") { SurfaceCard { ServiceStatusCard(state) } }
+            item(key = "serviceStatus") { SurfaceCard { ServiceStatusCard(state, isCompanionTrial) } }
         }
         // 默认下载音质：下载时优先用这档，音源没有则自动降级。
         item(key = "quality") {
@@ -349,7 +350,7 @@ private fun FileOpsKeyCard(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Dimens.SpaceSmall)) {
         Text("文件操作密钥", style = MaterialTheme.typography.titleMedium)
         Text(
-            "长按歌曲删除/改名时要用。密钥在电脑上服务启动日志里，或 E:\\nsmic\\server\\.file_ops_key 文件里。",
+            "长按歌曲删除或改名时要用。请在配对的电脑上打开服务目录里的 .file_ops_key；它不是曲库访问密钥。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -388,12 +389,13 @@ private fun FileOpsKeyCard(
 
 /** 服务状态卡：地址由 Jellyfin 服务器地址自动推导（同主机 + 8900），没有手动入口。 */
 @Composable
-private fun ServiceStatusCard(state: QQDownloadUiState) {
+private fun ServiceStatusCard(state: QQDownloadUiState, isCompanionTrial: Boolean) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Dimens.SpaceTiny)) {
         Text("QQ 音乐导入服务", style = MaterialTheme.typography.titleMedium)
         if (state.service.serviceUrl.isBlank()) {
             Text(
-                "等待服务器地址：登录 Jellyfin 后会自动连接同机的下载服务。",
+                if (isCompanionTrial) "等待电脑曲库配对信息，无需登录 Jellyfin。"
+                else "等待服务器地址：登录 Jellyfin 后会自动连接同机的下载服务。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

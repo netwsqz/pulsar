@@ -1,5 +1,7 @@
 package com.example.pulsar
 
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.example.pulsar.data.qqdownload.QQDownloadPreferences
 import com.example.pulsar.data.qqdownload.QQAlbumDto
 import com.example.pulsar.data.qqdownload.QQAlbumSongDto
 import com.example.pulsar.data.qqdownload.QQDownloadAlbumResponse
@@ -23,7 +25,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class QQDownloadViewModelTest {
@@ -84,6 +88,41 @@ class QQDownloadViewModelTest {
         assertEquals(oldUrl, preferences.savedUrl)
         assertEquals("test-file-op-key", preferences.savedKey)
         assertEquals("", viewModel.state.value.settings.fileOpsKey)
+    }
+
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun `试用文件操作密钥按电脑地址保存 不覆盖原有设置`() = runTest {
+        val oldUrl = "http://192.168.1.10:8900"
+        val pairedUrl = "http://192.168.1.20:8900"
+        val preferences = QQDownloadPreferences(PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        })
+        preferences.saveServiceUrl(oldUrl)
+        preferences.saveFileOpsKey("original-file-key")
+        val api = FakeQQApi()
+        fun viewModel(url: String) = QQDownloadViewModel(
+            preferences,
+            object : QQDownloadApiFactory { override fun create(baseUrl: String): QQDownloadApi = api },
+            StandardTestDispatcher(testScheduler),
+            trialServiceUrl = url,
+        )
+        val trial = viewModel(pairedUrl)
+        advanceUntilIdle()
+        assertEquals("", trial.state.value.settings.fileOpsKey)
+        trial.updateFileOpsKeyInput(" paired-file-key ")
+        trial.saveFileOpsKey()
+        advanceUntilIdle()
+        assertEquals("original-file-key", preferences.fileOpsKey())
+        assertEquals(oldUrl, preferences.serviceUrl())
+
+        val reopened = viewModel(pairedUrl)
+        val oldComputer = viewModel(oldUrl)
+        advanceUntilIdle()
+        assertEquals("paired-file-key", reopened.state.value.settings.fileOpsKey)
+        // 原设置的服务地址曾会自动跟随 Jellyfin 变化，不能靠地址推断旧密钥归属。
+        assertEquals("", oldComputer.state.value.settings.fileOpsKey)
     }
 
     @Test
@@ -1200,6 +1239,14 @@ class QQDownloadViewModelTest {
         }
         override suspend fun saveQuality(newQuality: String) {
             qualityValue = newQuality
+        }
+
+        private val pairedKeys = mutableMapOf<String, String>()
+
+        override suspend fun pairedFileOpsKey(serviceUrl: String): String = pairedKeys[serviceUrl].orEmpty()
+
+        override suspend fun savePairedFileOpsKey(serviceUrl: String, key: String) {
+            pairedKeys[serviceUrl] = key
         }
 
         override suspend fun saveFileOpsKey(key: String) {

@@ -55,4 +55,4 @@ data class LibraryRestoreResponse(
 
 /** 清空回收站：唯一不可逆的操作，[purged] 是真删掉的文件数。 */
 @Serializable
-data class LibraryPurgeResponse(val purged: Int = 0)
+data class LibraryPurgeResponse(val purged: Int)

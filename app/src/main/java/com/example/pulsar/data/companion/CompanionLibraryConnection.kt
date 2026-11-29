@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.example.pulsar.data.CoverRequest
+import com.example.pulsar.data.libraryfiles.LibraryFilesDataSource
 import com.example.pulsar.domain.model.Playlist
 import com.example.pulsar.domain.model.Track
 import com.example.pulsar.playback.PlaybackReportChannel
@@ -58,6 +59,14 @@ internal class CompanionLibraryConnection(
         private set
 
     fun streamUrl(mediaId: String): String? = current?.streamUrl(mediaId)
+
+    internal fun fileOps(scope: String, key: String): LibraryFilesDataSource? = current
+        ?.takeIf { it.scope == scope }
+        ?.let { LibraryFilesDataSource(client, it.serviceUrl, key) }
+
+    internal fun fileEditId(scope: String, mediaId: String): String? = current
+        ?.takeIf { it.scope == scope }
+        ?.trackId(mediaId)
 
     fun artwork(track: Track, scope: String): CompanionArtworkRequest? {
         val pairing = current?.takeIf { it.scope == scope } ?: return null

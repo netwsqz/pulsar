@@ -7,7 +7,7 @@ import warnings
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +20,7 @@ with warnings.catch_warnings():
 import qqmusic_service as service
 from library_files import LibraryFiles
 from library_index import LibraryIndex, same_song
+from pc_library import library_router
 from test_library_files import minimal_flac
 
 
@@ -778,11 +779,11 @@ class LibraryIndexWiringTest(unittest.TestCase):
 
             service._note_downloaded("E:/file/Te_Music/x.flac")  # 不应抛出
 
-    def test_nothing_happens_when_the_download_left_no_path(self):
+    def test_missing_path_falls_back_to_refresh(self):
         with patch.object(service, "_library_index") as index:
             service._note_downloaded(None)
 
-        index.note_downloaded.assert_not_called()
+        index.refresh.assert_called_once()
 
 
 # ─── 曲库文件操作：密钥与索引联动（工单 02） ────────────────
@@ -804,6 +805,8 @@ LIBRARY_ROUTES = {
     "/api/library/recycle",
     "/api/library/recycle/restore",
     "/api/library/recycle/purge",
+    "/api/library/tracks/{track_id}/rename",
+    "/api/library/tracks/{track_id}/delete",
 }
 
 TEST_KEY = "test-key-please-ignore"
@@ -968,6 +971,149 @@ class LibraryIndexRefreshTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual({"ok": True, "path": "周杰伦/叶惠美/03 晴天.flac"}, response.json())
         self.assertTrue(self.index.contains("晴天 (Live)", "周杰伦"))
+
+
+class PcLibraryWorkflowHttpTest(unittest.TestCase):
+    ACCESS = "a" * 64
+    READ = {"Authorization": f"Bearer {ACCESS}"}
+    WRITE = {"X-Pulsar-Key": TEST_KEY}
+    TRACKS = "/api/library/tracks"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.library = root / "library"
+        self.library.mkdir()
+        self.song = self.library / "单曲.flac"
+        self.song.write_bytes(minimal_flac())
+        index = LibraryIndex(self.library)
+        index.refresh()
+        files = LibraryFiles(self.library, root / "recycle")
+        for name, value in (("_library_index", index), ("_library_files", files), ("_file_ops_key", TEST_KEY)):
+            self.enterContext(patch.object(service, name, value))
+        key_file = root / ".library_access_key"
+        key_file.write_text(self.ACCESS, encoding="ascii")
+        # 只启动临时曲库路由的生命周期，不启动真实服务的导入线程和扫描线程。
+        app = FastAPI()
+        app.include_router(library_router(index, key_file))
+        app.mount("/", service.app)
+        self.client = self.enterContext(TestClient(app))
+
+    def tracks(self):
+        response = self.client.get(self.TRACKS, headers=self.READ)
+        self.assertEqual(200, response.status_code)
+        return response.json()["tracks"]
+
+    def test_rename_by_track_id_refreshes_embedded_tags_without_exposing_paths(self):
+        track, = self.tracks()
+        url = f"{self.TRACKS}/{track['id']}/rename"
+        version = {"If-Match": f'"{track["revision"]}"'}
+        body = {"title": "新歌名", "artist": "新歌手", "album": "新专辑"}
+        for wrong in (self.READ, {"X-Pulsar-Key": self.ACCESS}):
+            denied = self.client.post(url, json=body, headers=wrong | version)
+            self.assertEqual(401, denied.status_code)
+        self.assertEqual([track], self.tracks())
+
+        response = self.client.post(url, json=body, headers=self.WRITE | version)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"ok": True}, response.json())
+        refreshed, = self.tracks()
+        self.assertEqual(track["id"], refreshed["id"])
+        self.assertNotEqual(track["revision"], refreshed["revision"])
+        self.assertEqual(body, {name: refreshed[name] for name in body})
+        self.assertNotIn("path", refreshed)
+    def test_delete_and_restore_refresh_catalog_but_refuse_stale_file_revision(self):
+        track, = self.tracks()
+        url = f"{self.TRACKS}/{track['id']}/delete"
+        version = {"If-Match": f'"{track["revision"]}"'}
+        self.assertEqual(401, self.client.post(url, headers=self.READ | version).status_code)
+        self.assertEqual(412, self.client.post(url, headers=self.WRITE).status_code)
+        self.song.write_bytes(minimal_flac() + b"new audio frame")
+        self.assertEqual(412, self.client.post(url, headers=self.WRITE | version).status_code)
+        self.assertTrue(self.song.is_file())
+
+        current, = self.tracks()
+        response = self.client.post(url, headers=self.WRITE | {"If-Match": f'"{current["revision"]}"'})
+        self.assertEqual(200, response.status_code)
+        self.assertEqual({"deleted": True}, response.json())
+        self.assertEqual([], self.tracks())
+
+        recycle = self.client.get("/api/library/recycle", headers=self.WRITE).json()["files"]
+        rel_path = recycle[0]["rel_path"]
+        body = {"paths": [rel_path]}
+        self.assertEqual(401, self.client.post("/api/library/recycle/restore", json=body, headers=self.READ).status_code)
+        restored = self.client.post("/api/library/recycle/restore", json=body, headers=self.WRITE)
+        self.assertEqual([rel_path], restored.json()["restored"])
+        self.assertEqual([track["id"]], [row["id"] for row in self.tracks()])
+        missing = self.client.post("/api/library/recycle/restore", json=body, headers=self.WRITE).json()
+        self.assertEqual([], missing["restored"])
+        self.assertTrue(missing["failed"])
+    def test_replaced_file_after_catalog_lookup_is_not_edited_or_moved(self):
+        for operation in ("rename", "delete"):
+            with self.subTest(operation=operation):
+                track, = self.tracks()
+                route = f"{self.TRACKS}/{track['id']}/{operation}"
+                files = service._library_files
+                edit = getattr(files, operation)
+                new_bytes = self.song.read_bytes() + b"another audio frame"
+
+                def replace_then_edit(*args, **kwargs):
+                    incoming = self.library / "替换文件.tmp"
+                    incoming.write_bytes(new_bytes)
+                    incoming.replace(self.song)
+                    return edit(*args, **kwargs)
+
+                body = {"title": "不要改这首"} if operation == "rename" else None
+                with patch.object(files, operation, side_effect=replace_then_edit):
+                    result = self.client.post(route, headers=self.WRITE | {"If-Match": f'"{track["revision"]}"'}, json=body)
+                self.assertEqual(412, result.status_code)
+                self.assertEqual(new_bytes, self.song.read_bytes())
+                self.assertEqual([], self.client.get("/api/library/recycle", headers=self.WRITE).json()["files"])
+
+    def test_refresh_finds_successful_import_even_without_a_printed_path(self):
+        mid = "000gtopG1e7HB2"
+        self.assertEqual(["单曲"], [track["title"] for track in self.tracks()])
+        with patch.object(service, "jobs", {}), patch.object(service, "job_queue", service.queue.Queue()):
+            started = self.client.post("/api/download", json={"song_mid": mid, "title": "导入的新歌"})
+            job = started.json()["job_id"]
+
+            def download(_mid, _quality, _auth, output_root, _ffmpeg):
+                (output_root / "导入的新歌.flac").write_bytes(minimal_flac())
+                return True
+
+            with patch.object(service, "LIBRARY_ROOT", self.library), \
+                    patch.object(service, "_service_state", service._service_state.copy()), \
+                    patch.object(service, "_clean_stage_dir"), \
+                    patch.object(service, "find_ffmpeg", return_value="test-ffmpeg"), \
+                    patch.object(service, "get_auth", return_value={}), \
+                    patch.object(service.dl, "process_song", side_effect=download), \
+                    patch.object(service.job_queue, "get", side_effect=[job, StopIteration]), \
+                    patch.object(service.time, "sleep"):
+                with self.assertRaises(StopIteration):
+                    service._worker()
+
+            self.assertEqual("done", self.client.get(f"/api/jobs/{job}").json()["status"])
+            self.assertEqual({"导入的新歌", "单曲"}, {track["title"] for track in self.tracks()})
+
+    def test_unavailable_file_ops_key_disables_writes_only_and_preserves_key_file(self):
+        key_file = self.library.parent / "broken_key"
+        key_file.write_bytes(b"\xff")
+        with patch.object(service, "KEY_FILE", key_file), self.assertLogs(service.log, level="WARNING"):
+            loaded = service._load_or_create_key()
+        self.assertIsNone(loaded)
+        self.assertEqual(b"\xff", key_file.read_bytes())
+        with patch.object(service, "_file_ops_key", loaded):
+            self.assertEqual(503, self.client.get("/api/library/recycle", headers=self.WRITE).status_code)
+            self.assertEqual(["单曲"], [track["title"] for track in self.tracks()])
+            self.assertEqual(200, self.client.get("/api/health").status_code)
+
+    def test_expired_qq_credential_does_not_disable_paired_catalog(self):
+        before = self.tracks()
+        with patch.dict(service._service_state, credential_expired=True):
+            response = self.client.get("/api/search", params={"q": "单曲"})
+            self.assertEqual(503, response.status_code)
+            self.assertEqual(before, self.tracks())
 
 
 if __name__ == "__main__":

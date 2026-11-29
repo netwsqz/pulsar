@@ -51,7 +51,7 @@ class QQDownloadViewModel(
     private val preferences: QQDownloadSettings,
     private val apiFactory: QQDownloadApiFactory,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    /** 试用时仅在内存使用配对的服务地址（空串 = 未配对），不读写旧地址或文件操作密钥。 */
+    /** 试用使用配对地址与按地址保存的文件操作密钥，不覆盖原设置。空串 = 未配对。 */
     private val trialServiceUrl: String? = null,
 ) : ViewModel() {
 
@@ -89,7 +89,7 @@ class QQDownloadViewModel(
         viewModelScope.launch(dispatcher) {
             val url = trialServiceUrl ?: preferences.serviceUrl()
             val quality = preferences.quality()
-            val fileOpsKey = if (trialServiceUrl == null) preferences.fileOpsKey() else ""
+            val fileOpsKey = if (trialServiceUrl == null) preferences.fileOpsKey() else preferences.pairedFileOpsKey(url)
             updateService { it.copy(serviceUrl = url) }
             updateSettings { it.copy(quality = quality, fileOpsKey = fileOpsKey, fileOpsKeyInput = fileOpsKey) }
             if (url.isNotBlank()) {
@@ -155,8 +155,10 @@ class QQDownloadViewModel(
 
     fun saveFileOpsKey() {
         val key = _state.value.settings.fileOpsKeyInput.trim()
+        if (trialServiceUrl?.isBlank() == true) return
         viewModelScope.launch(dispatcher) {
-            preferences.saveFileOpsKey(key)
+            if (trialServiceUrl == null) preferences.saveFileOpsKey(key)
+            else preferences.savePairedFileOpsKey(trialServiceUrl, key)
             updateSettings { it.copy(fileOpsKey = key, fileOpsKeyInput = key) }
         }
     }

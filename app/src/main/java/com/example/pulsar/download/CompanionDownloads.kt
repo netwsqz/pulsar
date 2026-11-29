@@ -119,13 +119,24 @@ internal class CompanionDownloads(
         copy.key.takeIf { bytes.hasCompleteCopy(it) && savedPairing() == pairing }
     }
 
-    suspend fun deleteAlbum(pairing: String, albumId: String, playingId: String?): Int = localResult(0) {
+    suspend fun deleteAlbum(pairing: String, albumId: String, playingId: String?): Int =
+        deleteCopies(pairing, playingId) { entries -> entries.filter { it.album.id == albumId }.flatMap { it.tracks } }
+
+    /** 专辑重新分组后，详情页只删除页面曲目对应的已登记版本，不按旧分组扩大范围。 */
+    suspend fun deleteTarget(target: CompanionDownloadTarget, playingId: String?): Int {
+        val keys = target.task.tracks.mapTo(hashSetOf()) { it.key }
+        return deleteCopies(target.pairing, playingId) { entries ->
+            entries.flatMap { it.tracks }.filter { CompanionDownloadCopy(target.pairing, it).key in keys }
+        }
+    }
+
+    private suspend fun deleteCopies(
+        pairing: String, playingId: String?, select: (List<CompanionDownloadEntry>) -> List<Track>,
+    ): Int = localResult(0) {
         mutation.withLock {
-            if (savedPairing() != pairing) return@withLock 0
-            val entry = read(pairing).firstOrNull { it.album.id == albumId } ?: return@withLock 0
-            if (hasRunningTask(pairing)) return@withLock 0 // 不和正在写入的副本争同一份字节。
+            if (savedPairing() != pairing || hasRunningTask(pairing)) return@withLock 0
             val complete = bytes.completeKeys()
-            val keys = entry.tracks.map { CompanionDownloadCopy(pairing, it) }
+            val keys = select(read(pairing)).map { CompanionDownloadCopy(pairing, it) }
                 .filter { it.key in complete && !it.isPlaying(playingId) }.mapTo(hashSetOf()) { it.key }
             remove(pairing, keys)
             keys.size

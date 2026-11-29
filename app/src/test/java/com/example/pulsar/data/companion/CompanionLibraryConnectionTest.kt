@@ -152,7 +152,7 @@ class CompanionLibraryConnectionTest {
                     assertEquals("http://192.168.1.8:8900/api/library/evidence", request.url.toString())
                     assertEquals("""{"paths":["$path"]}""", (request.body as OutgoingContent.ByteArrayContent).bytes().decodeToString())
                     respond("""{"tracks":[{"path":"$returnedPath","id":"$trackId","title":"新曲目","artist":"歌手",
-                        "album":"专辑","revision":"$revision","size":4,"sha256":"${"d".repeat(64)}"}]}""")
+                        "album":"专辑","album_artist":"专辑歌手","revision":"$revision","size":4,"sha256":"${"d".repeat(64)}"}]}""")
                 }
                 else -> error("请求方法不正确")
             }
@@ -163,6 +163,7 @@ class CompanionLibraryConnectionTest {
             val checked = checkNotNull(connection.evidence(listOf(path)))
             assertEquals(connection.savedScope(), checked.scope)
             assertEquals("新曲目", checked.candidates.single().track.title)
+            assertEquals("专辑歌手", checked.candidates.single().track.albumArtist)
             assertEquals(revision, checked.candidates.single().track.sourceRevision)
             returnedPath = "E:/Music/另一首.flac"
             assertEquals(null, connection.evidence(listOf(path)))

@@ -77,6 +77,33 @@ class CompanionDownloadsTest {
         assertEquals(emptyList<Any>(), downloads.load(pairing))
     }
 
+    @Test
+    fun `合并后的专辑识别原先分开保存的下载 删除只影响新版专辑对应的副本`() = runTest {
+        val preferences = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        }
+        val bytes = PhoneCopies().apply { finishSecond.complete(Unit) }
+        val scheduler = DownloadScheduler(backgroundScope, bytes, DataStoreDownloadLedgerStore(preferences))
+        val pairing = "a".repeat(64)
+        val downloads = CompanionDownloads(preferences, bytes, scheduler) { pairing }
+        val solo = track("独唱", 'c')
+        val duet = track("合唱", 'd').copy(artist = "歌手 / 合作歌手")
+        val other = track("不同专辑的同名曲目", 'e')
+        fun target(group: Album, vararg tracks: Track) =
+            CompanionDownloadTarget(pairing, group, tracks.map { it to "http://pc/${it.id}" })
+        val oldSolo = target(album, solo, other)
+        val oldDuet = target(album.copy(id = "合作专辑", artist = duet.artist), duet)
+        for (old in listOf(oldSolo, oldDuet)) {
+            downloads.enqueue(old)
+            downloads.actionStates(old).first { it == DownloadActionState.Downloaded }
+        }
+
+        val merged = target(album, solo.copy(albumArtist = "歌手"), duet.copy(albumArtist = "歌手"))
+        assertEquals(DownloadActionState.Downloaded, downloads.actionStates(merged).first())
+        assertEquals(2, downloads.deleteTarget(merged, playingId = null))
+        assertEquals(listOf(other), downloads.load(pairing).single().copies.map { it.track })
+    }
+
     private class PhoneCopies : MediaDownloads {
         val secondStarted = CompletableDeferred<Unit>()
         val finishSecond = CompletableDeferred<Unit>()

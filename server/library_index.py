@@ -252,6 +252,7 @@ class LibraryTrack:
     artist: str
     album: str
     has_artwork: bool = False
+    album_artist: str = ""
 
 
 class LibraryIndex:
@@ -482,7 +483,11 @@ class LibraryIndex:
         # ID 只取曲库相对路径，不随内嵌标签、内容或进程重启改变。
         relative = path.relative_to(self._root).as_posix()
         track_id = sha256(relative.encode("utf-8", errors="surrogatepass")).hexdigest()
-        return LibraryTrack(track_id, title, artist, _tag_value(tags, "album"), tags.get("has_artwork") is True)
+        return LibraryTrack(
+            track_id, title, artist, _tag_value(tags, "album"),
+            has_artwork=tags.get("has_artwork") is True,
+            album_artist=_tag_value(tags, "albumartist"),
+        )
 
     def _checked_audio_stat(self, path: Path) -> os.stat_result | None:
         if path == self._root or not path.is_relative_to(self._root):

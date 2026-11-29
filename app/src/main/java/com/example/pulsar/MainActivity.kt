@@ -4626,7 +4626,7 @@ private fun CompanionDownloadButton(
             onMessage = onMessage,
             enqueue = { target?.let(library::enqueue) },
             cancel = { target?.let(library::cancel) },
-            delete = { if (target == null) 0 else library.deleteAlbum(target.pairing, target.album.id, playingId) },
+            delete = { if (target == null) 0 else library.deleteTarget(target, playingId) },
         )
     }
 }

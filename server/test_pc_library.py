@@ -188,12 +188,29 @@ class PcLibraryHttpTest(unittest.TestCase):
             [(t["title"], t["artist"], t["album"]) for t in tracks],
         )
         for track in tracks:
-            self.assertEqual({"id", "title", "artist", "album", "revision", "has_artwork"}, set(track))
+            self.assertEqual({"id", "title", "artist", "album", "album_artist", "revision", "has_artwork"}, set(track))
+            self.assertEqual("", track["album_artist"])
             self.assertRegex(track["revision"], r"^[0-9a-f]{64}$")
             self.assertRegex(track["id"], r"^[0-9a-f]{64}$")
         self.assertEqual(len(tracks), len({track["id"] for track in tracks}))
         for private in (str(self.root), "临时文件夹", ".flac", self.KEY):
             self.assertNotIn(private, response.text)
+
+    def test_catalog_keeps_album_artist_separate_from_track_artist(self):
+        solo = self.make_track("歌手甲/专辑/01 独唱.flac", title="独唱", artist="歌手甲", album="专辑",
+                               albumartist="歌手甲")
+        duet = self.make_track("歌手甲/专辑/02 合唱.flac", title="合唱", artist="歌手甲 / 歌手乙", album="专辑",
+                               albumartist="歌手甲")
+        original = [path.read_bytes() for path in (solo, duet)]
+        self.index.refresh()
+        with self.client() as client:
+            response = client.get(self.TRACKS, headers=self.AUTH)
+        self.assertEqual(200, response.status_code)
+        self.assertCountEqual(
+            [("独唱", "歌手甲", "歌手甲"), ("合唱", "歌手甲 / 歌手乙", "歌手甲")],
+            [(row["title"], row["artist"], row["album_artist"]) for row in response.json()["tracks"]],
+        )
+        self.assertEqual(original, [path.read_bytes() for path in (solo, duet)])
 
     def test_authorized_audio_returns_original_bytes_and_supports_seeking(self):
         track = self.make_track("歌手/专辑/01 文件.flac", title="原声")

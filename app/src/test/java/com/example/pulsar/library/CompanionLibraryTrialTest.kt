@@ -609,6 +609,31 @@ class CompanionLibraryTrialTest {
     }
 
     @Test
+    fun `合作曲和独唱归入同一张专辑 曲目仍显示合作歌手`() = runTest {
+        val preferences = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            temp.root.resolve("pulsar.preferences_pb")
+        }
+        HttpClient(MockEngine {
+            respond("""{"tracks":[{"id":"$id","title":"独唱","artist":"歌手甲","album":"专辑","album_artist":"歌手甲"},
+                {"id":"${"b".repeat(64)}","title":"合唱","artist":"歌手甲 / 歌手乙","album":"专辑","album_artist":"歌手甲"},
+                {"id":"${"c".repeat(64)}","title":"同名专辑的歌","artist":"歌手乙","album":"专辑","album_artist":"歌手乙"}]}""")
+        }).use { client ->
+            val connection = CompanionLibraryConnection(client, CompanionPairingStore(preferences))
+            connection.pair("192.168.1.8", "test-key").getOrThrow()
+            val trial = CompanionLibraryTrial(connection, backgroundScope, StandardTestDispatcher(testScheduler))
+            trial.enter()
+            val loaded = trial.state.first { !it.isLoading }
+            val albums = checkNotNull(loaded.albums)
+            assertEquals(2, albums.size)
+            val album = albums.single { it.artist == "歌手甲" }
+            val tracks = checkNotNull(trial.albumTracks(album))
+            assertEquals(listOf("歌手甲", "歌手甲 / 歌手乙"), tracks.map(Track::artist))
+            assertEquals(album, trial.albumFor(tracks.last()))
+            assertEquals("同名专辑的歌", trial.albumTracks(albums.single { it.artist == "歌手乙" })?.single()?.title)
+        }
+    }
+
+    @Test
     fun `专辑和艺术家沿用歌曲和搜索的曲目身份 专辑可借同组另一首的内嵌封面`() = runTest {
         val preferences = PreferenceDataStoreFactory.create(scope = backgroundScope) {
             temp.root.resolve("pulsar.preferences_pb")

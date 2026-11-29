@@ -24,4 +24,6 @@ data class Track(
     val filePath: String? = null,
     /** 电脑文件版本。用于确认关联仍有效，以及避免续传时混用不同版本的字节。 */
     val sourceRevision: String? = null,
+    /** 电脑曲库的专辑歌手；曲目演唱者仍用 [artist]。旧清单不含此字段。 */
+    val albumArtist: String? = null,
 )

@@ -13,7 +13,7 @@ internal class CompanionTrackCatalog(val tracks: List<Track>, knownTotals: Map<S
         val first = members.first()
         Album(
             id, albumIdentityOf(first).displayName.ifEmpty { "未标注专辑" },
-            first.artist, maxOf(members.size, knownTotals[id] ?: 0),
+            albumCredit(first), maxOf(members.size, knownTotals[id] ?: 0),
             members.firstNotNullOfOrNull(Track::imageTag),
         )
     }
@@ -24,9 +24,12 @@ internal class CompanionTrackCatalog(val tracks: List<Track>, knownTotals: Map<S
     fun members(album: Album): List<Track> = byAlbum[album.id].orEmpty()
     fun artworkTrack(album: Album): Track? = members(album).firstOrNull { it.imageTag != null }
 
-    // 保持 #49 已用的下载分组 ID；同名专辑至少按歌手区分。
+    // 无专辑歌手时保留旧分组；普通专辑的歌手一致时 ID 不变。
     private fun albumId(track: Track): String {
-        val artist = normalizedNameKey(track.artist).orEmpty()
+        val artist = normalizedNameKey(albumCredit(track)).orEmpty()
         return "${artist.length}:$artist:${albumIdentityOf(track).key}"
     }
+
+    private fun albumCredit(track: Track): String =
+        track.albumArtist?.takeIf { it.isNotBlank() && track.album.isNotBlank() } ?: track.artist
 }

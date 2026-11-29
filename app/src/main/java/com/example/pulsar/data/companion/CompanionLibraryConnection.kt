@@ -362,12 +362,14 @@ private data class CompanionTracksResponse(val tracks: List<CompanionTrack>)
 private data class CompanionTrack(
     val id: String, val title: String, val artist: String, val album: String, val revision: String? = null,
     @SerialName("has_artwork") val hasArtwork: Boolean = false,
+    @SerialName("album_artist") val albumArtist: String? = null,
 ) {
     fun toTrack(pairing: CompanionPairing): Track {
         val validRevision = revision?.takeIf(trackIdPattern::matches)
         return Track(
             pairing.mediaId(id), title, artist, album, null, validRevision.takeIf { hasArtwork },
             sourceRevision = validRevision,
+            albumArtist = albumArtist?.trim()?.takeIf(String::isNotEmpty),
         )
     }
 }
@@ -383,8 +385,10 @@ private data class CompanionEvidenceRow(
     val path: String, val id: String, val title: String, val artist: String, val album: String,
     val revision: String, val size: Long, val sha256: String,
     @SerialName("has_artwork") val hasArtwork: Boolean = false,
+    @SerialName("album_artist") val albumArtist: String? = null,
 ) {
-    fun toTrack(pairing: CompanionPairing) = CompanionTrack(id, title, artist, album, revision, hasArtwork).toTrack(pairing)
+    fun toTrack(pairing: CompanionPairing) =
+        CompanionTrack(id, title, artist, album, revision, hasArtwork, albumArtist).toTrack(pairing)
 }
 
 internal fun interface CompanionDownloadEvidenceSource {

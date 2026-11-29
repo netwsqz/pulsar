@@ -43,6 +43,24 @@ internal class OldDownloadPreviewer(
 ) {
     internal suspend fun currentAccount(): AccountScope? = savedAccount()
 
+    internal suspend fun hasLegacyLedger(): Boolean = readLedger().entries.any { it.trackIds.isNotEmpty() }
+
+    /** 旧账号以外未能解释的记录或字节，不能当成「无旧下载」。 */
+    internal suspend fun hasNoUnaccountedCopies(account: AccountScope?): Boolean {
+        val entries = readLedger().entries.filter { it.trackIds.isNotEmpty() }
+        if (account == null) {
+            return entries.isEmpty() && readCopies { companionDownloadVersion(it) == null }.isEmpty()
+        }
+        if (entries.any { it.serverUrl.isBlank() || it.userId.isBlank() }) return false
+        val builder = JellyfinUrlBuilder(account.serverUrl)
+        val otherLibraries = entries.groupBy { it.serverUrl }.filterKeys { !sameLibrary(it, builder) }
+            .map { (url, records) -> JellyfinUrlBuilder(url) to records.flatMap { it.trackIds }.toSet() }
+        // 其它已知账号的下载不纳入本次迁移；不借它们的名单为当前账号确认归属。
+        return readCopies { companionDownloadVersion(it) == null && builder.mediaIdFromStreamKey(it) == null }.keys.all { key ->
+            otherLibraries.any { (library, ids) -> library.mediaIdFromStreamKey(key) in ids }
+        }
+    }
+
     suspend fun preview(): OldDownloadPreview = try {
         val account = currentAccount()
         if (account == null) OldDownloadPreview.NoSavedAccount else previewAccount(account)

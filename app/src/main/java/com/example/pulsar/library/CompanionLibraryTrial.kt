@@ -287,7 +287,7 @@ internal class CompanionLibraryTrial(
         reload { applyLocalCopies(pairing, null, connectionError) }
     }
 
-    private fun onlineScope(): String? {
+    internal fun onlineScope(): String? {
         val current = state.value
         return pairingScope.takeIf { active && !current.isLoading && !current.isOffline && current.error == null }
     }

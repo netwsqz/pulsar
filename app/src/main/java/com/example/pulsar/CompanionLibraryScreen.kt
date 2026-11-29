@@ -37,23 +37,26 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun CompanionPairingScreen(
     trial: CompanionLibraryTrial,
+    title: String,
     initialError: CompanionLibraryError?,
     onPaired: () -> Unit,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
+    onOpenDownloads: (() -> Unit)? = null,
+    onRollback: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var address by rememberSaveable { mutableStateOf("") }
     // 密钥不写入 Activity 状态，也不回填已保存的密钥。
     var accessKey by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf(initialError) }
-    BackHandler(onBack = onBack)
+    var error by remember { mutableStateOf<CompanionLibraryError?>(null) }
+    BackHandler(enabled = onBack != null && !loading) { onBack?.invoke() }
     Surface(Modifier.fillMaxSize()) {
         LibraryScreenScaffold(
-            title = "电脑曲库（试用）",
+            title = title,
             loadState = LoadState.Content,
             modifier = Modifier.navigationBarsPadding().imePadding(),
-            actions = { TextButton(onClick = onBack) { Text("返回") } },
+            actions = { onBack?.let { TextButton(onClick = it, enabled = !loading) { Text("返回") } } },
             loading = {},
         ) {
             Column(
@@ -81,7 +84,7 @@ internal fun CompanionPairingScreen(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     singleLine = true,
                 )
-                error?.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                (error ?: initialError)?.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Button(
                     onClick = {
                         val enteredKey = accessKey
@@ -99,6 +102,8 @@ internal fun CompanionPairingScreen(
                     },
                     enabled = !loading && address.isNotBlank() && accessKey.isNotBlank(),
                 ) { Text(if (loading) "连接中…" else "配对并打开曲库") }
+                onOpenDownloads?.let { TextButton(onClick = it, enabled = !loading) { Text("已下载") } }
+                onRollback?.let { TextButton(onClick = it, enabled = !loading) { Text("回退到 Jellyfin") } }
             }
         }
     }

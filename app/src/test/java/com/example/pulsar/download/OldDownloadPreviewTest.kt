@@ -17,6 +17,9 @@ import com.example.pulsar.data.companion.CompanionDownloadEvidence
 import com.example.pulsar.data.companion.CompanionDownloadEvidenceSource
 import com.example.pulsar.data.jellyfin.JellyfinApiFactory
 import com.example.pulsar.domain.model.Track
+import com.example.pulsar.library.LibraryChange
+import com.example.pulsar.library.LibrarySource
+import com.example.pulsar.library.LibrarySourceSelection
 import com.example.pulsar.playback.FakePlaybackGate
 import com.example.pulsar.playback.FakePlaybackRemote
 import com.example.pulsar.playback.PlaybackIntent
@@ -175,6 +178,71 @@ class OldDownloadPreviewTest {
 
         fixture.saveAccount("其他账号")
         assertEquals(ExistingDownloadView.NeedsConfirmation, fixture.existingDownloads().load())
+    }
+
+    @Test
+    fun `正式切换须保留专辑和列表的每份完整副本 未下完不计入但不能把待核对当作零份`() = runTest {
+        val fixture = Fixture(this)
+        fixture.saveAccount()
+        fixture.ledger.replaceAll(listOf(
+            entry("旧专辑", listOf("album", "partial")),
+            entry("旧列表", listOf("list"), DownloadKind.PLAYLIST),
+        ))
+        val album = fixture.copyAt("$base/Videos/album/stream?static=true")
+        fixture.copyAt("$base/Videos/list/stream?static=true")
+        fixture.copyAt("$base/Videos/partial/stream?static=true", cached = 2)
+        val existing = fixture.existingDownloads()
+        assertEquals(null, existing.cutoverReadiness())
+
+        existing.confirm(fixture.previewer.preview() as OldDownloadPreview.Report)
+        val ready = checkNotNull(existing.cutoverReadiness())
+        assertEquals(2, ready.completeCount)
+        fun reopen() = LibrarySourceSelection(
+            fixture.preferences, { "已保存配对" }, fixture.existingDownloads()::cutoverReadiness, { true },
+        )
+        val old = reopen()
+        assertEquals(LibrarySource.Jellyfin, old.startup()?.source)
+        val prepared = checkNotNull(old.companionPreparation { "已保存配对" })
+        assertEquals(2, prepared.completeCount)
+        assertEquals(LibraryChange.Scheduled, old.scheduleCompanion(prepared, { "已保存配对" }, { false }))
+        assertEquals(LibrarySource.Companion, reopen().startup()?.source)
+        val recovered = fixture.existingDownloads()
+        val savedCopies = (recovered.load() as ExistingDownloadView.Ready).playable
+        assertEquals(listOf("$base/Videos/album/stream?static=true", "$base/Videos/list/stream?static=true"),
+            savedCopies.map { recovered.playbackKey(it.mediaId) })
+
+        val playable = (existing.load() as ExistingDownloadView.Ready).playable.first()
+        existing.recordPlaybackFailure(playable.mediaId)
+        assertEquals(null, existing.cutoverReadiness())
+        existing.resetPlaybackFailures()
+        assertEquals(ready, existing.cutoverReadiness())
+
+        album.writeBytes(byteArrayOf(1, 2))
+        assertEquals(null, existing.cutoverReadiness())
+        fixture.copyAt("$base/Videos/album/stream?static=true")
+        fixture.copyAt("$base/Videos/unknown-owner/stream?static=true")
+        assertEquals(null, existing.cutoverReadiness())
+        fixture.clearAccount()
+        assertEquals(null, existing.cutoverReadiness())
+    }
+
+    @Test
+    fun `用户删掉已登记的旧下载后可以按剩余副本确认切换 不要求重下`() = runTest {
+        val fixture = Fixture(this)
+        fixture.saveAccount()
+        val kept = entry("保留的专辑", listOf("kept"))
+        fixture.ledger.replaceAll(listOf(kept, entry("已删除的专辑", listOf("removed"))))
+        fixture.copyAt("$base/Videos/kept/stream?static=true")
+        val removedKey = "$base/Videos/removed/stream?static=true"
+        fixture.copyAt(removedKey)
+        val existing = fixture.existingDownloads()
+        existing.confirm(fixture.previewer.preview() as OldDownloadPreview.Report)
+        assertEquals(2, existing.cutoverReadiness()?.completeCount)
+
+        fixture.ledger.replaceAll(listOf(kept))
+        assertEquals(null, existing.cutoverReadiness()) // 仍有无归属字节，不能跳过。
+        fixture.forgetCopy(removedKey)
+        assertEquals(1, existing.cutoverReadiness()?.completeCount)
     }
 
     @Test
@@ -391,7 +459,9 @@ class OldDownloadPreviewTest {
             },
         )
 
-        fun existingDownloads() = ExistingDownloads(previewer, DataStoreExistingDownloadStore(preferences))
+        fun existingDownloads() = ExistingDownloads(previewer, DataStoreExistingDownloadStore(preferences)) { key ->
+            cache().readCompleteCopyStamp(key)
+        }
 
         var companionScope = "paired-computer"
 
@@ -410,6 +480,8 @@ class OldDownloadPreviewTest {
             copies[key] = Triple(total, cached, file)
             return file
         }
+
+        fun forgetCopy(key: String) { copies.remove(key) }
 
         private fun cache(): Cache = Proxy.newProxyInstance(
             Cache::class.java.classLoader,

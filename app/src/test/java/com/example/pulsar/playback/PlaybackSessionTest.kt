@@ -81,6 +81,20 @@ class PlaybackSessionTest {
         return events
     }
 
+    @Test
+    fun `缓冲但还没有出声也不允许安排切换曲库 暂停后才允许`() = runTest {
+        val session = newSession()
+        assertFalse(session.canScheduleLibraryChange())
+        remote.snapshot = connected(playbackState = Player.STATE_BUFFERING).copy(playWhenReady = true)
+        assertFalse(session.canScheduleLibraryChange())
+        remote.snapshot = connected(isPlaying = true)
+        assertFalse(session.canScheduleLibraryChange())
+        remote.snapshot = connected(playbackState = Player.STATE_IDLE).copy(playWhenReady = true)
+        assertTrue(session.canScheduleLibraryChange()) // 播放失败后已空闲，仍可主动回退。
+        remote.snapshot = connected()
+        assertTrue(session.canScheduleLibraryChange())
+    }
+
     // ── 连接 ────────────────────────────────────────────────────────────────
 
     @Test

@@ -34,6 +34,7 @@ import com.example.pulsar.download.LinkedDownloads
 import com.example.pulsar.download.DownloadLibrary
 import com.example.pulsar.download.ExistingDownloads
 import com.example.pulsar.download.OldDownloadPreviewer
+import com.example.pulsar.library.LibrarySourceSelection
 import com.example.pulsar.session.Session
 import com.example.pulsar.session.SessionManager
 import io.ktor.client.HttpClient
@@ -41,6 +42,8 @@ import io.ktor.client.engine.android.Android
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.Proxy
@@ -100,6 +103,27 @@ class PulsarApplication : Application() {
             },
             store = CompanionPairingStore(pulsarPreferencesDataStore),
         )
+    }
+
+    internal val librarySourceSelection by lazy {
+        LibrarySourceSelection(
+            pulsarPreferencesDataStore,
+            savedPairing = { companionLibrary.savedScope() },
+            legacyDownloads = {
+                withContext(Dispatchers.IO) { downloadLibrary.cutoverReadiness() }
+            },
+            hasJellyfinHistory = {
+                isAppUpgrade() || InstallationIdStore(pulsarPreferencesDataStore).hasId() ||
+                    sessionManager.savedDownloadAccount() != null || File(filesDir, kLibrarySnapshotFileName).exists() ||
+                    oldDownloadPreviewer.hasLegacyLedger()
+            },
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isAppUpgrade(): Boolean {
+        val installed = packageManager.getPackageInfo(packageName, 0)
+        return installed.firstInstallTime != installed.lastUpdateTime
     }
 
     internal val companionImageLoader by lazy {
@@ -167,9 +191,10 @@ class PulsarApplication : Application() {
      * 淘汰器是 `NoOpCacheEvictor`：**不自动淘汰任何东西**，没有总量上限（ADR-0007）。
      * 用户的下载只有用户能删。
      */
+    private val downloadsDirectory get() = File(filesDir, kMediaDownloadsDirName)
     private val mediaCache = lazy<Cache> {
         SimpleCache(
-            File(filesDir, kMediaDownloadsDirName),
+            downloadsDirectory,
             NoOpCacheEvictor(),
             StandaloneDatabaseProvider(this)
         )
@@ -183,9 +208,12 @@ class PulsarApplication : Application() {
             readLedger = ledger::readForPreview,
             snapshot = librarySnapshotRepository(),
             readCopies = { acceptsKey ->
-                // 预览不为自己初始化 SimpleCache：首次打开会创建目录并整理索引。
-                if (!mediaCache.isInitialized()) throw java.io.IOException("音频索引尚未就绪")
-                mediaCacheStore.readDownloadCopies(acceptsKey)
+                // 预览不为自己初始化 SimpleCache；没有目录时也不会有本机副本。
+                if (!downloadsDirectory.exists()) emptyMap()
+                else {
+                    if (!mediaCache.isInitialized()) throw IOException("音频索引尚未就绪")
+                    mediaCacheStore.readDownloadCopies(acceptsKey)
+                }
             },
         )
     }
@@ -270,7 +298,9 @@ class PulsarApplication : Application() {
      * **进程级单例**——View 重建不能重来一份，账号作用域与快照都挂在它身上。
      */
     val downloadLibrary: DownloadLibrary by lazy {
-        val existing = ExistingDownloads(oldDownloadPreviewer, DataStoreExistingDownloadStore(pulsarPreferencesDataStore))
+        val existing = ExistingDownloads(oldDownloadPreviewer, DataStoreExistingDownloadStore(pulsarPreferencesDataStore)) {
+            mediaCacheStore.readCompleteCopyStamp(it)
+        }
         DownloadLibrary(
             downloads = mediaDownloads(),
             ledger = downloadLedgerStore(),

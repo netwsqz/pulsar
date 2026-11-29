@@ -47,7 +47,8 @@ internal data class RemoteSnapshot(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = C.TIME_UNSET,
-    val queue: List<QueueTrack> = emptyList()
+    val queue: List<QueueTrack> = emptyList(),
+    val playWhenReady: Boolean = isPlaying,
 )
 
 /**

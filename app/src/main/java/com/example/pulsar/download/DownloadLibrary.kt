@@ -60,6 +60,11 @@ class DownloadLibrary internal constructor(
     internal suspend fun loadExistingDownloads(): ExistingDownloadView =
         existingDownloads?.load() ?: ExistingDownloadView.Unavailable
 
+    internal suspend fun cutoverReadiness(): LegacyDownloadsReady? = existingDownloads?.cutoverReadiness()
+
+    /** 切换确认要读调度器当前状态，不能等界面快照追上排队或下载进度。 */
+    internal fun hasScheduledDownloads(): Boolean = scheduler.state.value.values.any { it is DownloadState.Downloading }
+
     internal suspend fun existingPlaybackKey(mediaId: String): String? = existingDownloads?.playbackKey(mediaId)
 
     internal val existingPlaybackFailures get() = existingDownloads?.failedPlaybackIds

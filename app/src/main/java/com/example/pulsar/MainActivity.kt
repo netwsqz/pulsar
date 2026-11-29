@@ -207,6 +207,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
@@ -225,6 +226,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -290,6 +292,8 @@ import com.example.pulsar.download.isCompanionDownloadMediaId
 import com.example.pulsar.download.existingDownloadPlaybackUri
 import com.example.pulsar.download.isExistingDownloadMediaId
 import com.example.pulsar.library.CompanionLibraryTrial
+import com.example.pulsar.library.LibrarySource
+import com.example.pulsar.library.LibraryStartup
 import com.example.pulsar.data.jellyfin.JellyfinError
 import com.example.pulsar.data.CoverRequest
 import com.example.pulsar.data.jellyfin.JellyfinUrlBuilder
@@ -388,11 +392,47 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, volumeKeys: ForegroundVolumeKeys) {
     val application = LocalContext.current.applicationContext as PulsarApplication
-    var showCompanionLibrary by rememberSaveable { mutableStateOf(false) }
+    // 先读设备上的选择，再创建旧 ViewModel，避免电脑曲库冷启动时偷跑 Jellyfin 请求。
+    var startup by remember(application) { mutableStateOf<LibraryStartup?>(null) }
+    var attempted by remember { mutableStateOf(false) }
+    var retry by remember { mutableStateOf(0) }
+    LaunchedEffect(application, retry) {
+        startup = application.librarySourceSelection.startup()
+        attempted = true
+    }
+    val selected = startup
+    if (selected == null) {
+        PulsarTheme(darkTheme = isSystemInDarkTheme()) {
+            Surface(Modifier.fillMaxSize()) {
+                if (attempted) {
+                    ErrorState("无法读取设备上的曲库选择", modifier = Modifier.statusBarsPadding(),
+                        onRetry = { attempted = false; retry++ })
+                } else {
+                    TrackListSkeleton(modifier = Modifier.statusBarsPadding().padding(Dimens.SpaceMedium))
+                }
+            }
+        }
+        return
+    }
+    key(selected.source) { PulsarLibrary(controllerFuture, volumeKeys, application, selected) }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun PulsarLibrary(
+    controllerFuture: ListenableFuture<MediaController>?,
+    volumeKeys: ForegroundVolumeKeys,
+    application: PulsarApplication,
+    startup: LibraryStartup,
+) {
+    val companionDefault = startup.source == LibrarySource.Companion
+    var showTrial by rememberSaveable { mutableStateOf(false) }
+    val trialActive = companionDefault || showTrial
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var showLocalDownloads by rememberSaveable { mutableStateOf(false) }
+    var showPreparationChanged by rememberSaveable { mutableStateOf(true) }
     val pageState = rememberSaveableStateHolder()
-    val viewModelFactory = remember(application) { JellyfinViewModelFactory(application, !showCompanionLibrary) }
+    val viewModelFactory = remember(application) { JellyfinViewModelFactory(application, !trialActive) }
     val viewModel: JellyfinViewModel = viewModel(factory = viewModelFactory)
     val scope = rememberCoroutineScope()
     val trial = remember(application, scope) {
@@ -417,15 +457,15 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
     val currentTrack by viewModel.currentTrack.collectAsStateWithLifecycle()
 
     fun setTrial(enabled: Boolean) {
+        if (companionDefault) return
         viewModel.setLibraryActive(!enabled)
         if (enabled) trial.enter() else trial.leave()
         showPairing = false
-        showCompanionLibrary = enabled
+        showTrial = enabled
     }
 
-    // Activity 重建时试用来源仍独立；冷启动没有这段页面状态，默认还是 Jellyfin。
-    LaunchedEffect(trial) { if (showCompanionLibrary) trial.enter() }
-    val trialActive = showCompanionLibrary
+    // 页面状态仅恢复试用浏览；正式来源由进程启动时读取的选择决定。
+    LaunchedEffect(trial) { if (trialActive) trial.enter() }
     val mediaItems = remember(viewModel, trial) {
         TrackMediaItemFactory { track ->
             when {
@@ -437,13 +477,14 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
             }
         }
     }
+    val activeLibrary by rememberUpdatedState(trialActive)
     val gate = remember(viewModel, trial) {
         object : PlaybackGate {
             override fun isPlayable(track: Track): Boolean = unplayableReason(track) == null
 
             override fun unplayableReason(track: Track): String? = when {
                 isExistingDownloadMediaId(track.id) -> null // 播放数据源打开时重新核对落盘归属与原字节。
-                showCompanionLibrary -> trial.unplayableReason(track)
+                activeLibrary -> trial.unplayableReason(track)
                 isCompanionMediaId(track.id) || isCompanionDownloadMediaId(track.id) -> "请从当前曲库重新选择歌曲"
                 else -> viewModel.unplayableReason(track)
             }
@@ -482,12 +523,35 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
     val seed = coverTheme.seed.color.takeIf { coverTheme.seed.source != ThemeSeedSource.Default }
     PulsarTheme(darkTheme = darkTheme, seed = seed) {
         val openLocalDownloads = { showLocalDownloads = true }
+        var showSourceChange by remember { mutableStateOf(false) }
+        if (startup.preparationChanged && showPreparationChanged) {
+            AlertDialog(
+                onDismissRequest = { showPreparationChanged = false },
+                title = { Text("未切换曲库") },
+                text = { Text("配对或旧下载的核对结果有变化，仍使用原曲库。请重新核对后再确认，原副本没有被移动或删除。") },
+                confirmButton = { TextButton(onClick = { showPreparationChanged = false }) { Text("知道了") } },
+            )
+        }
+        if (showSourceChange) {
+            LibrarySourceChangeDialog(
+                useCompanion = !companionDefault,
+                selection = application.librarySourceSelection,
+                onlinePairing = trial::onlineScope,
+                busy = {
+                    !playbackSession.canScheduleLibraryChange() ||
+                        application.downloadLibrary.hasScheduledDownloads()
+                },
+                onClose = { showSourceChange = false },
+            )
+        }
         if (showLocalDownloads) {
             pageState.SaveableStateProvider("local-downloads") {
+                // 配对失效也能通过已下载播放电脑副本；不因修复密钥而遮住本机内容。
                 MusicLibraryScreen(
                     library = LibraryState(),
                     session = SessionState(),
                     downloads = DownloadsState(cachedAlbums = emptyList()),
+                    companionGroups = trialState.downloads.takeIf { trialActive },
                     viewModel = viewModel,
                     playbackSession = playbackSession,
                     qqState = QQDownloadUiState(),
@@ -507,11 +571,16 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
             pageState.SaveableStateProvider("companion-pairing") {
                 CompanionPairingScreen(
                     trial = trial,
+                    title = if (companionDefault) "连接电脑曲库" else "电脑曲库（试用）",
                     initialError = trialState.error,
                     onPaired = { showPairing = false },
-                    onBack = {
-                        if (showPairing && !trialState.needsPairing) showPairing = false else setTrial(false)
+                    onBack = when {
+                        showPairing -> ({ showPairing = false })
+                        companionDefault -> null
+                        else -> ({ setTrial(false) })
                     },
+                    onOpenDownloads = openLocalDownloads.takeIf { companionDefault },
+                    onRollback = { showSourceChange = true }.takeIf { companionDefault },
                 )
             }
         } else if (!trialActive && !state.session.isRestoring && state.library.tracks == null) {
@@ -520,7 +589,11 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
             }
         } else {
             // 换配对后不恢复上一台电脑的详情页或列表名称；同一配对转屏仍保留导航。
-            val sourceKey = if (trialActive) "companion-library:${trialState.pairingScope.orEmpty()}" else "jellyfin-library"
+            val sourceKey = when {
+                companionDefault -> "companion-default:${trialState.pairingScope.orEmpty()}"
+                trialActive -> "companion-trial:${trialState.pairingScope.orEmpty()}"
+                else -> "jellyfin-library"
+            }
             pageState.SaveableStateProvider(sourceKey) {
                 val qqViewModel = rememberQqViewModel(application, if (trialActive) trialState.serviceUrl.orEmpty() else null)
                 val qqState by qqViewModel.state.collectAsStateWithLifecycle()
@@ -558,6 +631,8 @@ private fun PulsarEntry(controllerFuture: ListenableFuture<MediaController>?, vo
                     companionGroups = trialState.downloads.takeIf { trialActive },
                     onRePair = { showPairing = true },
                     onExitTrial = { setTrial(false) },
+                    companionDefault = companionDefault,
+                    onSourceChange = ({ showSourceChange = true }).takeIf { trialActive },
                 )
             }
         }
@@ -945,9 +1020,12 @@ private fun MusicLibraryScreen(
     companionGroups: List<CompanionDownloadedAlbum>? = null,
     onRePair: () -> Unit,
     onExitTrial: () -> Unit,
+    companionDefault: Boolean = false,
+    onSourceChange: (() -> Unit)? = null,
     onCloseLocalDownloads: (() -> Unit)? = null,
 ) {
     val trialActive = companionTrial != null
+    val canExitTrial = trialActive && !companionDefault
     val trialPlaylists = companionTrial?.playlists?.collectAsStateWithLifecycle()?.value
     val fileOps = companionTrial?.fileOps?.collectAsStateWithLifecycle()?.value ?: library.fileOps
     val retryPlaylists = if (companionTrial != null && (library.isOffline || session.errorMessage != null)) {
@@ -959,7 +1037,7 @@ private fun MusicLibraryScreen(
     val localDownloadsOnly = onCloseLocalDownloads != null
     val defaultSection = when {
         localDownloadsOnly -> LibrarySection.CachedCopies
-        trialActive -> LibrarySection.Tracks
+        canExitTrial -> LibrarySection.Tracks
         else -> LibrarySection.Discover
     }
     val context = LocalContext.current
@@ -1156,7 +1234,7 @@ private fun MusicLibraryScreen(
     val currentListTracks: List<Track> = currentListTracks(section, visible, discoverPicks)
     // 系统返回键 + 侧滑手势：详情页返回来源页（列表页或搜索页）；非默认页签（歌曲/专辑/播放列表/搜索）
     // 先回到默认的发现页；只有已在发现页时按返回才走系统默认行为（退出应用）。
-    BackHandler(trialActive || localDownloadsOnly || section != defaultSection) {
+    BackHandler(canExitTrial || localDownloadsOnly || section != defaultSection) {
         if (onCloseLocalDownloads != null) {
             onCloseLocalDownloads()
             return@BackHandler
@@ -1187,7 +1265,7 @@ private fun MusicLibraryScreen(
             // 已下载和 QQ 音乐导入都是设置里的二级页。
             LibrarySection.CachedCopies -> goTo(if (trialActive) defaultSection else LibrarySection.Settings, isBack = true)
             LibrarySection.DownloadService -> goTo(LibrarySection.Settings, isBack = true)
-            else -> if (trialActive && section == defaultSection) onExitTrial() else goTo(defaultSection, isBack = true)
+            else -> if (canExitTrial && section == defaultSection) onExitTrial() else goTo(defaultSection, isBack = true)
         }
     }
     // 多选模式下返回键先退出多选，而不是退出页面（后声明的 BackHandler 优先响应）。
@@ -1601,7 +1679,9 @@ private fun MusicLibraryScreen(
                 onOpenTrialDownloads = { goTo(LibrarySection.CachedCopies) }.takeIf { trialActive },
                 onSignOut = viewModel::signOut,
                 onRePair = onRePair.takeIf { trialActive },
-                onExitTrial = onExitTrial.takeIf { trialActive },
+                onExitTrial = onExitTrial.takeIf { canExitTrial },
+                onSourceChange = onSourceChange,
+                sourceChangeLabel = if (companionDefault) "回退到 Jellyfin" else "设为默认曲库",
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
@@ -1871,6 +1951,8 @@ private fun GlassChipBar(
     onSignOut: () -> Unit,
     onRePair: (() -> Unit)? = null,
     onExitTrial: (() -> Unit)? = null,
+    onSourceChange: (() -> Unit)? = null,
+    sourceChangeLabel: String,
     modifier: Modifier = Modifier
 ) {
     // 可读性表面色：非组合的 onDrawSurface 里不能读 MaterialTheme，先取出来。
@@ -1984,7 +2066,7 @@ private fun GlassChipBar(
                             onShowSettings()
                         }
                     )
-                    if (onExitTrial == null) {
+                    if (onOpenTrialDownloads == null) {
                         DropdownMenuItem(
                             text = { Text("退出登录") },
                             onClick = {
@@ -1993,15 +2075,13 @@ private fun GlassChipBar(
                             }
                         )
                     } else {
-                        if (onOpenTrialDownloads != null) {
-                            DropdownMenuItem(
-                                text = { Text("已下载") },
-                                onClick = {
-                                    moreMenuExpanded = false
-                                    onOpenTrialDownloads()
-                                },
-                            )
-                        }
+                        DropdownMenuItem(
+                            text = { Text("已下载") },
+                            onClick = {
+                                moreMenuExpanded = false
+                                onOpenTrialDownloads()
+                            },
+                        )
                         if (onRePair != null) {
                             DropdownMenuItem(
                                 text = { Text("更换配对") },
@@ -2011,13 +2091,24 @@ private fun GlassChipBar(
                                 }
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("退出电脑曲库试用") },
-                            onClick = {
-                                moreMenuExpanded = false
-                                onExitTrial()
-                            }
-                        )
+                        if (onSourceChange != null) {
+                            DropdownMenuItem(
+                                text = { Text(sourceChangeLabel) },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onSourceChange()
+                                },
+                            )
+                        }
+                        if (onExitTrial != null) {
+                            DropdownMenuItem(
+                                text = { Text("退出电脑曲库试用") },
+                                onClick = {
+                                    moreMenuExpanded = false
+                                    onExitTrial()
+                                },
+                            )
+                        }
                     }
                 }
             }

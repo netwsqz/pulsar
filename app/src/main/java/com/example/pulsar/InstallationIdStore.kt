@@ -16,6 +16,9 @@ val android.content.Context.pulsarPreferencesDataStore: DataStore<Preferences> b
 )
 
 class InstallationIdStore(private val dataStore: DataStore<Preferences>) {
+    // 旧版本只在使用 Jellyfin 时生成这个 ID；判断是否升级时只读，不生成新 ID。
+    internal suspend fun hasId(): Boolean = !dataStore.data.first()[installationIdKey].isNullOrBlank()
+
     suspend fun getOrCreate(): String {
         val existingId = dataStore.data.first()[installationIdKey]
         if (!existingId.isNullOrBlank()) return existingId

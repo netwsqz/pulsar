@@ -47,10 +47,14 @@ internal sealed interface ExistingDownloadView {
 
 internal enum class ExistingDownloadApply { Applied, Partial, PreviewChanged, Unavailable, RecheckRequired }
 
+/** 只包含本机核对结果的指纹和数量，不保存旧地址、曲目名单或凭据。 */
+internal data class LegacyDownloadsReady(val proof: String, val completeCount: Int)
+
 /** 只登记已确认的旧副本；可播资格仍取下载名单和原字节的交集，不复制名单或音频。 */
 internal class ExistingDownloads(
     private val previewer: OldDownloadPreviewer,
     private val store: ExistingDownloadStore,
+    private val copyStamp: suspend (String) -> String? = { null },
 ) {
     private val confirmLock = Mutex()
     private val failed = MutableStateFlow<Set<String>>(emptySet())
@@ -82,6 +86,36 @@ internal class ExistingDownloads(
                 }
             }
         }
+
+    /** 待核对、未登记或不能打开的完整副本都拦住切换；确定未下完的字节仍原样保留。 */
+    suspend fun cutoverReadiness(): LegacyDownloadsReady? = localResult(null) {
+        confirmLock.withLock {
+            val report = when (val preview = previewer.preview()) {
+                OldDownloadPreview.Unavailable -> return@withLock null
+                OldDownloadPreview.NoSavedAccount -> return@withLock if (previewer.hasNoUnaccountedCopies(null) &&
+                    previewer.currentAccount() == null) LegacyDownloadsReady("no-legacy-account", 0) else null
+                is OldDownloadPreview.Report -> preview
+            }
+            if (report.pending.isNotEmpty() || !previewer.hasNoUnaccountedCopies(report.account)) return@withLock null
+            val confirmed = store.read(report.account).mapTo(hashSetOf(), OldDownloadItem::trackId)
+            // 正常删除会同时移除名单和字节；保留历史确认记录，但不要求重下已主动删除的副本。
+            val unfinished = report.unfinished.mapTo(hashSetOf(), OldDownloadItem::trackId)
+            val complete = report.complete.mapTo(sortedSetOf(), OldDownloadItem::trackId)
+            if (confirmed.any { it in unfinished } || !confirmed.containsAll(complete)) return@withLock null
+            val builder = JellyfinUrlBuilder(report.account.serverUrl)
+            val idsAndStamps = complete.map { id ->
+                val key = builder.mediaStreamUrl(id)
+                val mediaId = existingDownloadMediaId(report.account, key)
+                val stamp = copyStamp(key) ?: return@withLock null
+                mediaId to stamp
+            }
+            if (previewer.currentAccount() != report.account || idsAndStamps.any { it.first in failed.value }) {
+                return@withLock null
+            }
+            val proof = Json.encodeToString(report.account.identity() to idsAndStamps).encodeUtf8().sha256().hex()
+            LegacyDownloadsReady(proof, complete.size)
+        }
+    }
 
     /** 由播放服务解析本机媒体地址；不接受调用方传入的原缓存键。 */
     suspend fun playbackKey(mediaId: String): String? = localResult(null) {

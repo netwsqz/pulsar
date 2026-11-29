@@ -118,7 +118,8 @@ internal class MediaControllerPlaybackRemote(
             isPlaying = current.isPlaying,
             positionMs = current.currentPosition,
             durationMs = current.duration,
-            queue = current.queueSnapshot()
+            queue = current.queueSnapshot(),
+            playWhenReady = current.playWhenReady,
         )
     }
 

@@ -232,6 +232,12 @@ internal class PlaybackSession(
         }
     }
 
+    /** 正在播放或正在为播放缓冲，都不能当成可以切换来源的空闲时机。 */
+    fun canScheduleLibraryChange(): Boolean = remote.snapshot().let {
+        val preparingOrReady = it.playbackState == Player.STATE_BUFFERING || it.playbackState == Player.STATE_READY
+        !closed && it.isConnected && !it.isPlaying && !(it.playWhenReady && preparingOrReady)
+    }
+
     /** 唯一入口。返回 `false` = 意图没有生效（会话已关闭 / 未连接 / 命令不可用）。 */
     fun dispatch(intent: PlaybackIntent): Boolean {
         if (closed) return false
